@@ -50,6 +50,12 @@ struct Listener : OpenAxisListener {
     std::vector<ConnectionState> states;
     std::optional<NavigationQuery> query;
     std::vector<Response> responses;
+    std::vector<NavigationMarkerStyles> styles;
+    bool withdraw_on_style = false;
+    void on_navigation_marker_styles(const NavigationMarkerStyles &s) override {
+        styles.push_back(s);
+        if (withdraw_on_style && !s.roles.empty()) client->send_capabilities({});
+    }
     int poses = 0, queries = 0, extensions = 0;
     bool throw_extension = false;
     bool complete_inline = false;
@@ -117,6 +123,28 @@ int main() try {
         for (const auto &m : received) if (m["type"] == "response" && m["id"] == id) return m;
         return nullptr;
     };
+    NavigationMarkerStyles styles{{{"future",42}}};
+    publish(message_value(styles));
+    publish({{"type","request"},{"id",87},{"method","test.handled"}});
+    loop.until([&] { return !response(87).is_null(); });
+    check(listener->styles.empty(), "unnegotiated styles");
+    client.send_capabilities({"navigation"});
+    publish(message_value(styles));
+    publish({{"type","navigation.marker_styles"},{"roles",42}});
+    publish({{"type","request"},{"id",88},{"method","test.handled"}});
+    loop.until([&] { return !response(88).is_null(); });
+    check(listener->styles.size() == 1 && client.marker_styles().roles == styles.roles, "malformed envelope discarded prior snapshot");
+    client.send_capabilities({});
+    check(listener->styles.size() == 2 && client.marker_styles().roles.empty(), "withdrawal retained styles");
+    listener->withdraw_on_style = true;
+    extra->styles.clear();
+    client.send_capabilities({"navigation"});
+    publish(message_value(styles));
+    publish({{"type","request"},{"id",86},{"method","test.handled"}});
+    loop.until([&] { return !response(86).is_null(); });
+    check(extra->styles.size() == 1 && extra->styles.front().roles.empty(),
+          "later listener received a retired style after the reset");
+    listener->withdraw_on_style = false;
     std::ifstream client_file(std::string(OPENAXIS_FIXTURES) + "/client.json");
     Value client_fixture; client_file >> client_fixture;
     for (const auto &m : client_fixture["malformed_requests"]) {

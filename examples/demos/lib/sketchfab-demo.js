@@ -2,13 +2,15 @@ import { SketchfabCamera, callApi } from './sketchfab-camera.js';
 import { createSketchfabNavigation, cloneCamera, pivotScreen, measureTranslationScale, SKETCHFAB_NAVIGATION_TAGS } from './sketchfab-navigation.js';
 import { OpenAxisClient, AsyncNavigationSession, NavigationDiagnostics, DIAGNOSTIC_COLORS, UNAVAILABLE } from '../../../ts/sdk/src/index.js';
 import { PerspectiveCamera } from 'three';
+import { markerBitmap } from './marker-bitmap.js';
 import { NavigationDiagnosticOverlay } from './navigation-diagnostic-overlay.js';
 import { manageFocus } from './focus-manager.js';
 import { createStatusHUD } from './status-hud.js';
 
 const $ = id => document.getElementById(id);
 let api, camera, binding, initial, applied, generation = 0, controlEpoch = 0, active = false, documentId;
-let cursor = null, authoritativePivot;
+let cursor = null, markers = [];
+const glyphs = new Map();
 let navigationMode = 'orbit';
 let travelMultiplier = 1;
 function navigationTags() {
@@ -33,12 +35,37 @@ function controlled(value) {
   if (!value) cursor = null;
   $('controls').disabled = !value;
 }
-function showAuthoritativePivot() {
+function drawMarkers() {
+  if (!markers.length && !glyphs.size) return;
   const rect = $('stage').getBoundingClientRect();
-  const screen = binding && authoritativePivot ? pivotScreen(binding.camera, binding.fov, rect.width / rect.height, authoritativePivot) : undefined;
-  const marker = $('pivot-marker');
-  marker.hidden = !screen || !active;
-  if (screen) { marker.style.left = `${(screen.x+1)*50}%`; marker.style.top = `${(1-screen.y)*50}%`; }
+  const ratio = window.devicePixelRatio || 1;
+  for (const [role, glyph] of glyphs) {
+    if (!markers.some(marker => marker.role === role)) { glyph.canvas.remove(); glyphs.delete(role); }
+  }
+  for (const { role, point, style } of markers) {
+    let glyph = glyphs.get(role);
+    if (!glyph) {
+      const canvas = document.createElement('canvas');
+      canvas.className = 'navigation-marker'; canvas.setAttribute('aria-label', role);
+      $('stage').appendChild(canvas);
+      glyph = { canvas }; glyphs.set(role, glyph);
+    }
+    const { canvas } = glyph;
+    if (glyph.style !== style || glyph.ratio !== ratio) {
+      glyph.style = style; glyph.ratio = ratio;
+      const bitmap = markerBitmap(style, ratio);
+      canvas.width = bitmap?.width ?? 0; canvas.height = bitmap?.height ?? 0;
+      if (bitmap) {
+        canvas.style.width = `${bitmap.logicalWidth}px`; canvas.style.height = `${bitmap.logicalHeight}px`;
+        const ctx = canvas.getContext('2d');
+        const image = ctx.createImageData(bitmap.width, bitmap.height);
+        image.data.set(bitmap.pixels); ctx.putImageData(image, 0, 0);
+      }
+    }
+    const screen = active && binding && rect.height && pivotScreen(binding.camera, binding.fov, rect.width / rect.height, point);
+    canvas.hidden = !screen || !canvas.width;
+    if (screen) { canvas.style.left = `${(screen.x+1)*50}%`; canvas.style.top = `${(1-screen.y)*50}%`; }
+  }
 }
 const updateHUD = createStatusHUD({ pauseHint: false });
 const navigationDiagnostics = new NavigationDiagnostics();
@@ -61,15 +88,16 @@ const host = createSketchfabNavigation({
   onApplied(context, command) {
     if (binding !== context) return;
     camera = context.camera;
-    showAuthoritativePivot();
+    drawMarkers();
     applied = command;
     diagnostics(`setCameraLookAt + setCameraRoll acknowledged\nRoll: ${(command.roll*180/Math.PI).toFixed(2)}° (${command.roll.toFixed(5)} rad)\nEye: ${command.position.map(v=>v.toFixed(4))}\nTarget: ${command.target.map(v=>v.toFixed(4))}\nPivot: ${camera.pivot.toArray().map(v=>v.toFixed(4))}`);
   },
   onError: error => report(error.message),
-  onPivot: point => {
-    authoritativePivot = point;
+  onMarkers: snapshot => {
+    markers = snapshot;
+    const point = markers.find(marker => marker.role === 'pivot')?.point;
     $('device-pivot').textContent = point ? `Device pivot: ${point.map(v=>v.toFixed(3)).join(', ')}` : 'Device pivot: idle';
-    showAuthoritativePivot();
+    drawMarkers();
   },
   onPick: ({ name, point }) => {
     $('pick-status').textContent = `${name}: ${point ? `surface hit (${point.map(v=>v.toFixed(3)).join(', ')})` : 'no surface hit'}`;
@@ -87,7 +115,7 @@ const fm = manageFocus(client, {
   onPauseChange: paused => { updateHUD.setPaused(paused); $('pause').textContent = paused ? 'Resume device' : 'Pause device'; },
 });
 fm.pause();
-function invalidate() { binding = undefined; authoritativePivot = undefined; $('device-pivot').textContent = 'Device pivot: idle'; showAuthoritativePivot(); session.contextChanged(); }
+function invalidate() { binding = undefined; markers = []; $('device-pivot').textContent = 'Device pivot: idle'; drawMarkers(); session.contextChanged(); }
 async function manual(change) {
   if (!active || !binding) return;
   const previous = binding, epoch = controlEpoch;
@@ -245,7 +273,7 @@ $('shield').addEventListener('pointermove', event => {
 $('shield').addEventListener('pointerleave', () => { cursor = null; });
 addEventListener('blur', () => { cursor = null; session.checkContext(); });
 document.addEventListener('visibilitychange', () => session.checkContext());
-addEventListener('resize', () => { cursor = null; showAuthoritativePivot(); session.contextChanged(); });
+addEventListener('resize', () => { cursor = null; drawMarkers(); session.contextChanged(); });
 addEventListener('pagehide', event => {
   cursor = null; session.contextChanged();
   if (event.persisted) return; // FocusManager suspends/reconnects without resetting pose or roll.

@@ -83,7 +83,14 @@ export interface CameraDeltaMessage {
   ortho_extent_scale?: number;
   delta_id?: OpenAxisInteger;
 }
-export interface CameraPivotMessage { type: "camera.pivot"; gesture_id: OpenAxisInteger; point: Vec3 }
+export interface CameraPivotMessage { type: "camera.pivot"; gesture_id: OpenAxisInteger; point: Vec3; anchor?: Vec3 | null }
+export interface ViewportBounds {
+  coordinate_space: string;
+  rect: { x: number; y: number; width: number; height: number };
+  window?: { kind: string; id: string };
+}
+export interface ViewportBoundsValue { bounds: ViewportBounds | null }
+export interface ViewportBoundsMessage extends ViewportBoundsValue { type: "viewport.bounds"; gesture_id?: OpenAxisInteger }
 export interface ObjectPoseMessage extends ObjectPoseValue {
   type: "object.pose";
   gesture_id: OpenAxisInteger;
@@ -97,15 +104,16 @@ export interface ObjectDeltaMessage {
   r: Vec3;
   delta_id?: OpenAxisInteger;
 }
-export interface ObjectPivotMessage { type: "object.pivot"; gesture_id: OpenAxisInteger; point: Vec3 }
+export interface ObjectPivotMessage { type: "object.pivot"; gesture_id: OpenAxisInteger; point: Vec3; anchor?: Vec3 | null }
+export interface NavigationMarkerStylesMessage { type: "navigation.marker_styles"; roles: WireMap }
 
 export type StandardMessage =
   | HelloMessage | HelloAckMessage | HeartbeatMessage | ErrorMessage
   | RequestMessage | ResponseMessage | TagsMessage | FocusMessage | CapabilitiesMessage
   | SubscribeMessage | AxesMessage | MotionStartMessage | MotionEndMessage
-  | MotionCancelMessage | ViewportSettledMessage | ButtonsMessage | FrameMessage
+  | MotionCancelMessage | ViewportSettledMessage | ViewportBoundsMessage | ButtonsMessage | FrameMessage
   | NavigationStateMessage | CameraPoseMessage | CameraDeltaMessage
-  | CameraPivotMessage | ObjectPoseMessage | ObjectDeltaMessage | ObjectPivotMessage;
+  | NavigationMarkerStylesMessage | CameraPivotMessage | ObjectPoseMessage | ObjectDeltaMessage | ObjectPivotMessage;
 
 export interface UnknownMessage {
   type: string;

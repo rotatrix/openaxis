@@ -134,7 +134,45 @@ void parity_checks() {
     CHECK(compare_poses(a, b).changed);
     CHECK(!compare_poses(a, b, ComparisonOptions{1e-3}).changed);
 }
+template<class T, class = void> struct CanRasterize : std::false_type {};
+template<class T> struct CanRasterize<T, std::void_t<decltype(std::declval<MarkerStyle>().rasterize(std::declval<T>()))>> : std::true_type {};
+static_assert(CanRasterize<int>::value && CanRasterize<double>::value && !CanRasterize<bool>::value);
+void marker_fixtures() {
+    std::ifstream input(std::string(OPENAXIS_FIXTURES) + "/markers.json");
+    Value fixture;
+    input >> fixture;
+    const MarkerStyles defaults;
+    CHECK(resolve_marker_styles(fixture.at("defaults")) == defaults);
+    const auto customized = resolve_marker_styles(fixture.at("styles").at("roles"));
+    CHECK(customized.anchor == defaults.anchor);
+    auto bitmap_case = [&](const Value &sample, const MarkerStyles &styles) {
+        const auto &style = sample.at("role") == "pivot" ? styles.pivot : styles.anchor;
+        auto bitmap = style.rasterize(sample.at("ratio"));
+        CHECK(bitmap.width == sample.at("side") && bitmap.height == bitmap.width);
+        CHECK(bitmap.logical_width == sample.at("logical_side") && bitmap.logical_height == bitmap.logical_width);
+        for (const auto &pixel : sample.value("samples", Value::array())) {
+            auto i = 4*(pixel.at(1).get<int>()*bitmap.width + pixel.at(0).get<int>());
+            for (int c = 0; c < 4; ++c) CHECK(bitmap.pixels.at(i+c) == pixel.at(2).at(c));
+        }
+    };
+    for (const auto &sample : fixture.at("bitmaps")) bitmap_case(sample, defaults);
+    bitmap_case(fixture.at("custom_bitmap"), customized);
+    for (double ratio : {0., -1., 24., std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        bool rejected = false;
+        try { defaults.pivot.rasterize(ratio); } catch (const std::invalid_argument &) { rejected = true; }
+        CHECK(rejected);
+    }
+    for (const auto &message : fixture.at("invalid_messages")) {
+        bool rejected = false;
+        try { validate_message(message); } catch (const std::exception &) { rejected = true; }
+        CHECK(rejected);
+    }
+    auto a = defaults.anchor.rasterize(1), b = defaults.anchor.rasterize(1);
+    a.pixels.front() = 123;
+    CHECK(b.pixels.front() == 0);
+}
 int main() try {
+    marker_fixtures();
     PumpScheduler scheduler;
     {
         OpenAxisClientOptions client_options{"helper-validation"};

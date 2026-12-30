@@ -1,3 +1,4 @@
+import { markerLifecycle, markerReentrancy, markerFallback } from "./marker-session-helper.mjs";
 import { proof, trust } from "./authorization-helper.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -14,6 +15,47 @@ class Socket {
   receive(value) { this.onmessage?.({ data: encode(value) }) }
 }
 globalThis.WebSocket = Socket;
+test("1.1 viewport captures coalesce, stay scoped, clear and never authorize pose writes", async t => {
+  const { camera, scheduler, session, socket } = await setup(t, {}, false);
+  let value = { bounds: { coordinate_space: "client-relative", rect: { x: 4, y: 20, width: 800, height: 600 } } };
+  const begin = camera.beginQuery.bind(camera);
+  camera.beginQuery = () => { const capture = begin(); return { ...capture, resolve: name => name === "viewport.bounds" ? value : capture.resolve(name) } };
+  const messages = () => socket.sent.filter(m => m.type === "viewport.bounds");
+  scheduler.run();
+  assert.deepEqual(messages(), [{ type: "viewport.bounds", ...value }]);
+  socket.receive({ type: "motion_start", gesture_id: 7 });
+  session.viewportChanged(); session.viewportChanged(); scheduler.run();
+  socket.receive({ type: "camera.pose", gesture_id: 7, seq: 1, ...pose(11) }); scheduler.run();
+  assert.equal(camera.writes.length, 0);
+  socket.receive({ type: "request", id: 2, method: "navigation.query", params: { gesture_id: 7, values: ["camera.pose"] } }); scheduler.run();
+  session.viewportChanged(); session.viewportChanged(); scheduler.run();
+  assert.equal(messages().length, 3); assert.equal(messages().at(-1).gesture_id, 7);
+  value = undefined; session.viewportChanged(); scheduler.run();
+  assert.deepEqual(messages().at(-1), { type: "viewport.bounds", bounds: null, gesture_id: 7 });
+});
+
+test("1.1 camera feedback replaces the legacy renderer and clears anchors independently", async t => {
+  const { camera, scheduler, socket } = await setup(t);
+  const feedback = []; camera.showCameraFeedback = (_, value) => feedback.push(value);
+  const pivot = { type: "camera.pivot", gesture_id: 7, point: [1,2,3] };
+  for (const anchor of [[4,5,6], [7,8,9], null]) {
+    socket.receive({ ...pivot, anchor }); scheduler.run();
+  }
+  assert.deepEqual(feedback.map(f => f.anchor), [[4,5,6], [7,8,9], undefined]);
+  assert.equal(camera.pivots.length, 0);
+  socket.receive({ type: "motion_end", gesture_id: 7 }); scheduler.run();
+  assert.equal(feedback.at(-1), undefined);
+});
+
+test("1.1 reentrant resize removes stale viewport facts from values and first", async t => {
+  const { camera, scheduler, session, socket } = await setup(t);
+  const value = { bounds: { coordinate_space: "desktop-relative", rect: { x: 0, y: 0, width: 800, height: 600 } } };
+  let resize = true;
+  camera.beginQuery = () => ({ resolve: () => { if (resize) { resize = false; session.viewportChanged() } return value } });
+  socket.receive({ type: "request", id: 9, method: "navigation.query", params: { gesture_id: 7, values: ["viewport.bounds"], first: ["viewport.bounds"] } }); scheduler.run();
+  assert.deepEqual(socket.sent.find(m => m.id === 9).result, { values: {}, first: null });
+  assert.deepEqual(socket.sent.filter(m => m.type === "viewport.bounds").at(-1).bounds, value.bounds);
+});
 test("object comparison ignores projection and retains rigid-motion tolerances", () => {
   const a = { t: [0,0,0], r: [0,0,0], fov: 1, ortho_extent: 1 };
   const b = { ...a, fov: 2, ortho_extent: 3 };
@@ -52,6 +94,7 @@ async function setup(t, options = {}, initialize = true) {
   socket.readyState = 1; socket.onopen();
   socket.receive({ type: "hello_ack", proto: "openaxis/1.0", server_name: "test" });
   await connected;
+  client.sendCapabilities(["navigation"]);
   t.after(async () => { session.close(); scheduler.run(); await client.disconnect() });
   if (initialize) {
     socket.receive({ type: "motion_start", gesture_id: 7 });
@@ -350,4 +393,48 @@ test("replacement gesture retires reserved poses even when both slots were full"
   scheduler.run();
   assert.equal(camera.writes.length, 0);
   assert.equal(object.writes.length, 0);
+});
+
+test("contained host and observer failures remain visible without breaking cleanup", async t => {
+  const records = [];
+  const log = configureLogging("callback-boundaries", { sinks: [(level, message) => records.push([level, message])] });
+  t.after(() => log.close());
+  const { camera, output, session } = await setup(t, { onEvent() { throw Error("observer bug") } });
+  camera.applyPose = () => { throw Error("apply bug") };
+  output("camera", 20, 1);
+  assert.ok(records.some(([level, message]) => level === "error" && message.includes("observer bug")));
+  assert.ok(records.some(([level, message]) => level === "error" && message.includes("apply bug")));
+  assert.equal(session.isActive, false);
+});
+
+test("diagnostic redraw failure is visible", () => {
+  const records = [];
+  const log = configureLogging("redraw-boundary", { sinks: [(level, message) => records.push(message)] });
+  try {
+    const diagnostics = new NavigationDiagnostics({ enabled: true });
+    diagnostics.onChanged = () => { throw Error("redraw bug") };
+    diagnostics.clear();
+    assert.ok(records.some(message => message.includes("redraw bug")));
+  } finally { log.close() }
+});
+
+test("styled camera and object markers follow the shared snapshots and captured context", t => markerLifecycle(t, setup));
+test("style refresh can retire the gesture before object delivery and reconnect resets styles", t => markerReentrancy(t, setup));
+test("legacy camera feedback and object point-only fallbacks retain their contracts", t => markerFallback(t, setup));
+
+test("late-attached session replays connection styles and isolates changes to the raw snapshot", async t => {
+  const { client, camera, scheduler, session, socket } = await setup(t);
+  session.close(); scheduler.run();
+  const style = {color:[7,8,9],inner_radius_px:0,outer_radius_px:2,outline_color:[0,0,0],outline_width_px:1};
+  socket.receive({type:"navigation.marker_styles",roles:{pivot:style}});
+  client.markerStyles.roles.pivot.color[0] = 99;
+  const markers = [];
+  camera.showNavigationMarkers = (_c,_target,value) => markers.push(value);
+  const late = new NavigationSession(client,camera,{scheduler});
+  t.after(() => { late.close(); scheduler.run() });
+  socket.receive({type:"motion_start",gesture_id:8});
+  socket.receive({type:"request",id:4,method:"navigation.query",params:{gesture_id:8,values:["camera.pose"]}});
+  socket.receive({type:"camera.pivot",gesture_id:8,point:[1,2,3]});
+  scheduler.run();
+  assert.deepEqual(markers.at(-1)[0].style.color, [7,8,9]);
 });

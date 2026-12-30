@@ -4,6 +4,7 @@
 #include "verify.hpp"
 #include <openaxis/version.hpp>
 #include "scheduled_work.hpp"
+#include "callback_boundary.hpp"
 #include <chrono>
 #include <climits>
 #include <deque>
@@ -21,6 +22,10 @@ struct OpenAxisClient::Impl {
     explicit Impl(OpenAxisClientOptions o, Scheduler::Callback run)
         : options(std::move(o)), work(options.scheduler, std::move(run)) {}
     OpenAxisClientOptions options;
+    Value hello;
+    NavigationMarkerStyles marker_styles;
+    std::uint64_t marker_styles_revision = 0;
+    bool navigation_advertised = false;
     detail::ScheduledWork work;
     bool failed = false;
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
@@ -38,6 +43,15 @@ struct OpenAxisClient::Impl {
         for (const auto &[_, listener] : listeners->ordinary)
             if (std::find(result.begin(), result.end(), listener) == result.end()) result.push_back(listener);
         return result;
+    }
+    void publish_marker_styles(NavigationMarkerStyles styles) {
+        marker_styles = styles;
+        const auto revision = ++marker_styles_revision;
+        const auto connection = generation;
+        for (const auto &listener : snapshot(true)) {
+            if (!ready || generation != connection || marker_styles_revision != revision) break;
+            detail::invoke_callback("navigation marker styles", [&] { listener->on_navigation_marker_styles(styles); });
+        }
     }
     openaxis_ix::WebSocket socket;
     std::mutex mutex;
@@ -97,7 +111,7 @@ struct OpenAxisClient::Impl {
         pending.clear();
         for (auto &entry : old)
             if (entry.second.reply)
-                entry.second.reply(nullptr, {{"code", code}});
+                detail::invoke_callback("RPC disconnect completion", [&] { entry.second.reply(nullptr, {{"code", code}}); });
     }
     bool write(const Value &m) {
         auto bytes = Value::to_msgpack(m);
@@ -120,7 +134,9 @@ OpenAxisClient::OpenAxisClient(OpenAxisClientOptions options, std::shared_ptr<Op
     if (!std::isfinite(s.options.handshake_timeout) || s.options.handshake_timeout <= 0 ||
         s.options.handshake_timeout > INT_MAX)
         throw std::invalid_argument("handshake_timeout must be positive and finite");
-    Value hello = {{"type", "hello"}, {"proto", "openaxis/1.0"}, {"client_name", s.options.client_name}};
+    auto &hello = s.hello;
+    hello = {{"type", "hello"}, {"proto", "openaxis/1.0"}, {"client_name", s.options.client_name},
+             {"sdk", {{"name", "openaxis-cpp"}, {"version", sdk_version}}}};
     if (!s.options.target.is_null()) hello["target"] = s.options.target;
     if (s.options.client_version) hello["client_version"] = *s.options.client_version;
     validate_message(hello);
@@ -144,6 +160,8 @@ OpenAxisClient::OpenAxisClient(OpenAxisClientOptions options, std::shared_ptr<Op
                 if (!event->binary || event->str.size() > 1024 * 1024)
                     throw std::invalid_argument("expected binary message <= 1 MiB");
                 message = Value::from_msgpack(event->str);
+                if (message.is_object() && message.value("type", Value{}) == "navigation.marker_styles" &&
+                    (!message.contains("roles") || !message["roles"].is_object())) return;
                 validate_message(message, true);
                 if (message["type"] == "request" && !message.contains("params"))
                     message["params"] = Value::object();
@@ -213,6 +231,7 @@ void OpenAxisClient::connect() {
         impl_->verification_expiry.reset();
         const auto generation = impl_->generation;
         set_state(ConnectionState::Connecting);
+        DiagnosticLog::emit("info", "OpenAxis client metadata: " + impl_->hello.dump(-1, ' ', false, Value::error_handler_t::replace));
         if (impl_->running && impl_->generation == generation) impl_->socket.start();
     }
 }
@@ -236,7 +255,7 @@ void OpenAxisClient::disconnect() {
     }
     p.fail_pending("disconnected");
     if (was && on_connection)
-        on_connection(false);
+        detail::invoke_callback("on_connection", [callback = on_connection] { callback(false); });
     if (lifecycle_) lifecycle_(false, "connection stopped");
     set_state(ConnectionState::Disconnected);
 }
@@ -268,13 +287,17 @@ void OpenAxisClient::set_state(ConnectionState state) {
     auto &p = *impl_;
     if (state == p.state) return;
     p.state = state;
+    if (state != ConnectionState::Connected) {
+        p.marker_styles = {};
+        p.navigation_advertised = false;
+    }
     const auto generation = p.generation;
     auto listeners = p.snapshot();
     if (p.listeners->navigation && std::find(listeners.begin(), listeners.end(), p.listeners->navigation) == listeners.end())
         listeners.insert(listeners.begin(), p.listeners->navigation);
     for (const auto &listener : listeners) {
         if (generation != p.generation || p.state != state) break;
-        try { listener->on_state_change(state); } catch (...) {}
+        detail::invoke_callback("listener.on_state_change", [&] { listener->on_state_change(state); });
     }
 }
 const std::string &OpenAxisClient::url() const { return impl_->options.url; }
@@ -292,11 +315,19 @@ bool OpenAxisClient::send(const Value &m) {
          std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch())
                  .count() >= *p.verification_expiry))
         return false;
-    return p.ready && p.write(m);
+    if (!p.ready || !p.write(m)) return false;
+    if (m.at("type") == "capabilities") {
+        const auto &names = m.at("capabilities");
+        bool enabled = std::find(names.begin(), names.end(), "navigation") != names.end();
+        if (std::exchange(p.navigation_advertised, enabled) && !enabled)
+            p.publish_marker_styles({});
+    }
+    return true;
 }
 bool OpenAxisClient::send_tags(std::vector<std::string> v) {
     return send({{"type", "tags"}, {"tags", v}});
 }
+NavigationMarkerStyles OpenAxisClient::marker_styles() const { return impl_->marker_styles; }
 bool OpenAxisClient::send_capabilities(std::vector<std::string> v) {
     return send({{"type", "capabilities"}, {"capabilities", v}});
 }
@@ -381,7 +412,7 @@ void OpenAxisClient::dispatch(const Value &m) {
     const auto generation = p.generation;
     const auto type = m.at("type").get<std::string>();
     const bool lifecycle = type == "motion_start" || type == "motion_end";
-    const bool navigation = type == "navigation.state" || type == "camera.pose" || type == "object.pose" ||
+    const bool navigation = type == "navigation.marker_styles" || type == "navigation.state" || type == "camera.pose" || type == "object.pose" ||
         type == "camera.pivot" || type == "object.pivot";
     auto notify = [&](auto callback) {
         auto listeners = p.snapshot(navigation);
@@ -389,7 +420,7 @@ void OpenAxisClient::dispatch(const Value &m) {
             listeners.insert(listeners.begin(), p.listeners->navigation);
         for (const auto &listener : listeners) {
             if (generation != p.generation || !p.ready) break;
-            try { callback(*listener); } catch (...) {}
+            detail::invoke_callback("listener notification", [&] { callback(*listener); });
         }
     };
     if (type == "request") {
@@ -444,11 +475,16 @@ void OpenAxisClient::dispatch(const Value &m) {
         if (type == "camera.pose") { CameraPose value; fill(value); notify([&](auto &l) { l.on_camera_pose(value); }); }
         else { ObjectPose value; fill(value); notify([&](auto &l) { l.on_object_pose(value); }); }
     } else if (type == "camera.pivot") {
-        const CameraPivot value{integer(m.at("gesture_id")), vector_from(m.at("point"))};
+        const CameraPivot value{integer(m.at("gesture_id")), vector_from(m.at("point")),
+            m.contains("anchor") && !m["anchor"].is_null() ? std::optional<Vec3>{vector_from(m["anchor"])} : std::optional<Vec3>{}};
         notify([&](auto &l) { l.on_camera_pivot(value); });
     } else if (type == "object.pivot") {
-        const ObjectPivot value{integer(m.at("gesture_id")), vector_from(m.at("point"))};
+        const ObjectPivot value{integer(m.at("gesture_id")), vector_from(m.at("point")),
+            m.contains("anchor") && !m["anchor"].is_null() ? std::optional<Vec3>{vector_from(m["anchor"])} : std::nullopt};
         notify([&](auto &l) { l.on_object_pivot(value); });
+    } else if (type == "navigation.marker_styles") {
+        if (!p.navigation_advertised) return;
+        p.publish_marker_styles({m.at("roles")});
     } else if (type == "navigation.state") {
         NavigationState value{integer(m.at("gesture_id")), {}, {}};
         if (m.contains("camera")) {
@@ -472,7 +508,7 @@ void OpenAxisClient::dispatch(const Value &m) {
              type != "viewport.settled" && type != "camera.delta" && type != "object.delta")
         notify([&](auto &l) { l.on_extension(type, m); });
     if (generation == p.generation && p.ready && on_message && !(navigation && p.listeners->navigation))
-        on_message(m);
+        detail::invoke_callback("on_message", [callback = on_message, &m] { callback(m); });
 }
 void OpenAxisClient::dispatch_pending() {
     auto &p = *impl_;
@@ -481,7 +517,12 @@ void OpenAxisClient::dispatch_pending() {
     const auto poll_generation = p.generation;
     struct Rearm {
         Impl &p;
-        ~Rearm() { p.arm(); }
+        ~Rearm() noexcept(false) {
+            if (std::uncaught_exceptions()) {
+                try { p.arm(); }
+                catch (...) { detail::report_callback_failure("scheduler rearm during exception"); }
+            } else p.arm();
+        }
     } rearm{p};
     std::deque<Impl::Event> events;
     bool overflow;
@@ -503,7 +544,7 @@ void OpenAxisClient::dispatch_pending() {
         p.verification_expiry.reset();
         p.fail_pending("disconnected");
         if (was && on_connection)
-            on_connection(false);
+            detail::invoke_callback("on_connection", [callback = on_connection] { callback(false); });
         set_state(ConnectionState::Disconnected);
     };
     if (overflow) {
@@ -511,7 +552,7 @@ void OpenAxisClient::dispatch_pending() {
         p.socket.close(1008, "host queue overflow");
         failed("OpenAxis host queue overflow");
         if (on_error)
-            on_error("OpenAxis host queue overflow");
+            detail::invoke_callback("on_error", [callback = on_error] { callback("OpenAxis host queue overflow"); });
         return;
     }
     for (const auto &e : events) {
@@ -545,13 +586,7 @@ void OpenAxisClient::dispatch_pending() {
             if (p.ready) disconnected();
             p.epoch = e.epoch;
             p.opened = Clock::now();
-            Value hello = {
-                {"type", "hello"}, {"proto", "openaxis/1.0"}, {"client_name", p.options.client_name},
-                {"sdk", {{"name", "openaxis-cpp"}, {"version", sdk_version}}}};
-            if (p.options.client_version) hello["client_version"] = *p.options.client_version;
-            if (!p.options.target.is_null())
-                hello["target"] = p.options.target;
-            p.write(hello);
+            p.write(p.hello);
         } else if (e.epoch != p.epoch)
             continue;
         else if (e.local && type == "_bad_request") {
@@ -560,7 +595,7 @@ void OpenAxisClient::dispatch_pending() {
             disconnected();
             failed(m.value("message", "connection lost"));
             if (type == "_error" && on_error)
-                on_error(m.value("message", "connection error"));
+                detail::invoke_callback("on_error", [callback = on_error, &m] { callback(m.value("message", "connection error")); });
         } else if (type == "hello_ack") {
             if (p.ready || p.verifying || m.value("proto", "") != "openaxis/1.0") {
                 disconnected();
@@ -613,7 +648,7 @@ void OpenAxisClient::dispatch_pending() {
             if (p.generation != poll_generation || !p.ready) continue;
             if (lifecycle_) lifecycle_(true, {});
             if (p.generation == poll_generation && p.ready && on_connection)
-                on_connection(true);
+                detail::invoke_callback("on_connection", [callback = on_connection] { callback(true); });
         } else if (p.ready) {
             if (p.verification_expiry &&
                 (diagnostic_time() >= p.verification_deadline ||
@@ -629,7 +664,7 @@ void OpenAxisClient::dispatch_pending() {
                     auto cb = std::move(it->second.reply);
                     p.pending.erase(it);
                     if (cb)
-                        cb(m.value("result", Value()), m.value("error", Value()));
+                        detail::invoke_callback("RPC response completion", [&] { cb(m.value("result", Value()), m.value("error", Value())); });
                 } else dispatch(m);
             } else dispatch(m);
         }
@@ -659,7 +694,7 @@ void OpenAxisClient::dispatch_pending() {
         auto cb = std::move(it->second.reply);
         p.pending.erase(it);
         if (cb)
-            cb(nullptr, {{"code", "timeout"}});
+            detail::invoke_callback("RPC timeout completion", [&] { cb(nullptr, {{"code", "timeout"}}); });
     }
 }
 } // namespace openaxis

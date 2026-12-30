@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { NavigationDiagnostics, DIAGNOSTIC_COLORS, UNAVAILABLE, comparePoses } from "../dist/index.js";
+import { NavigationDiagnostics, DIAGNOSTIC_COLORS, boxLabelPositions, UNAVAILABLE, comparePoses } from "../dist/index.js";
 import { formatEvent, formatLogLine } from "../dist/diagnostics.js";
 
 const fixture = name => JSON.parse(readFileSync(new URL(`../../../fixtures/openaxis-1.0/${name}.json`, import.meta.url)));
@@ -120,4 +120,33 @@ test("bounded history, expiry deadlines, disabled capture and failing sinks", ()
   assert.equal(d.presentation().expiresAt,undefined); assert.equal(d.presentation().lines.length,0);
   assert.equal(redraws,count);
   for (const options of [{ retention: NaN },{ retention: -1 },{ historyLimit: 0 },{ historyLimit: 1.5 }]) assert.throws(() => new NavigationDiagnostics(options));
+});
+
+test("shared hierarchy fixture draws each outline once and preserves wire indexes and named tones", () => {
+  const f = fixture("diagnostic-presentation").hierarchy, d = new NavigationDiagnostics({ enabled: true });
+  const q = { requestId: 1, values: Object.keys(f.facts), first: [] };
+  d.observe("query_started", { query: q }); d.setContext("view");
+  for (const [name,value] of Object.entries(f.facts)) fact(d,q,name,value);
+  const frame = d.presentation();
+  assert.deepEqual(frame.boxes, f.boxes);
+  assert.equal(frame.segments.length, f.segment_count);
+  const other = {point: [0,0,0], bounds_path: [{}, {bounds: f.facts["model.bounds"]}]};
+  fact(d,q,"pick.viewport_center",other);
+  const qualified = d.presentation().boxes.at(-1);
+  assert.equal(qualified.label, "pick.cursor[3] · pick.viewport_center[1] · model");
+  assert.equal(qualified.tone, "model");
+  frame.boxes[0].minimum[0] = 100;
+  assert.equal(d.presentation().boxes[0].minimum[0], -1);
+  d.observe("query_completed", { query:q, result:{}, durationMs:1 });
+  d.setContext("other"); assert.deepEqual(d.presentation().boxes, []);
+});
+
+test("label placement handles offscreen corners, center fallback, and coincident labels", () => {
+  const box = (lo,hi,label) => ({minimum:[lo,lo,0],maximum:[hi,hi,1],label,tone:"model"});
+  const boxes = [box(20,120,"a"), box(20,120,"b"), box(-10,110,"c"), box(110,120,"d")];
+  const placed = boxLabelPositions(boxes, ([x,y]) => [x,y], [100,100]);
+  assert.deepEqual(placed, [
+    {box:boxes[0],x:26,y:34}, {box:boxes[1],x:26,y:19}, {box:boxes[2],x:56,y:64},
+  ]);
+  assert.deepEqual(boxLabelPositions(boxes, () => undefined, [100,100]), []);
 });

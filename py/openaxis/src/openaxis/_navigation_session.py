@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from ._navigation_performance import NavigationPerformance
 from ._session import SessionState, compare, compare_object
 from .client import OpenAxisListener
+from .markers import DEFAULT_STYLES, pivot_markers, resolve_styles
+from .types import ViewportBounds, _viewport_bounds_value
 from .navigation import UNAVAILABLE
 from .types import CameraDelta, CameraPose, ObjectDelta, ObjectPose, ConnectionState, MotionCancel, Response, RpcError
 
@@ -40,7 +42,8 @@ class NavigationSession(OpenAxisListener):
     def __init__(self, client, adapter, scheduler, *, observation=None,
                  clock=time.monotonic, timeout=1.0, max_queries=32, max_work=64,
                  drain_budget=32, comparison=compare, observer=None, diagnostics=None,
-                 object_adapter=None, object_observation=None, object_comparison=compare_object):
+                 object_adapter=None, object_observation=None, object_comparison=compare_object,
+                 reports_viewport_bounds=False):
         if min(max_queries, max_work, drain_budget) < 1:
             raise ValueError("queue limits must be positive")
         self.client, self.adapter, self.scheduler = client, adapter, scheduler
@@ -49,6 +52,8 @@ class NavigationSession(OpenAxisListener):
         self.object_adapter, self.object_observation = object_adapter, object_observation
         self._object_state = SessionState(timeout=timeout, comparison=object_comparison, stream="object")
         self._object_context = None
+        self._references = {}
+        self._styles = DEFAULT_STYLES
         self._object_pivot = None
         self._observer = observer
         self.diagnostics = diagnostics
@@ -68,6 +73,10 @@ class NavigationSession(OpenAxisListener):
         self._navigation = self._pivot = None
         self._deferred_pose = None
         self._send = self._loop = None
+        self._reports_viewport_bounds = reports_viewport_bounds
+        self._viewport_version = 0
+        self._viewport_pending = False
+        self._viewport_supported = False
         self._detach = client._attach_navigation(self)
         if client.state == ConnectionState.CONNECTED:
             try:
@@ -82,16 +91,16 @@ class NavigationSession(OpenAxisListener):
             try:
                 self.diagnostics.observe(event, **values)
             except Exception:
-                log.debug("Navigation diagnostics failed", exc_info=True)
+                log.error("Navigation diagnostics failed", exc_info=True)
         if self._observer is not None:
             try:
                 self._observer(event, **values)
             except Exception:
-                log.debug("Navigation observer failed", exc_info=True)
+                log.error("Navigation observer failed", exc_info=True)
 
     def _wake(self):
         with self._lock:
-            if self._scheduled or self._draining or not (self._queue or self._cleanup or self._state.ending or self._diagnostic):
+            if self._scheduled or self._draining or not (self._queue or self._cleanup or self._state.ending or self._diagnostic or self._viewport_pending):
                 return
             self._scheduled = True
         try:
@@ -118,7 +127,7 @@ class NavigationSession(OpenAxisListener):
             self._queue.append(work)
         elif self._queue and kind != "query" and self._queue[-1][:2] == work[:2]:
             self._queue[-1] = work
-        elif sum(w[0] not in pose_kinds for w in self._queue) < self._max_work:
+        elif sum(w[0] not in ("pose", "object_pose", "styles") for w in self._queue) < self._max_work:
             self._queue.append(work)
         else:
             return False
@@ -128,11 +137,16 @@ class NavigationSession(OpenAxisListener):
         with self._lock:
             if self._closed:
                 return
+            self._viewport_version += 1
+            self._viewport_supported = self._reports_viewport_bounds
+            self._viewport_pending = state == ConnectionState.CONNECTED
             self._performance.finish("connection_changed", self.clock())
             self._state.connection()
             self._object_state.connection()
             retired = list(self._queries)
             self._queue.clear()
+            cached = getattr(self.client, "_marker_styles", None)
+            self._styles = resolve_styles(cached.roles) if state == ConnectionState.CONNECTED and cached else DEFAULT_STYLES
             self._cleanup = True
             self._cleanup_reason = "connection_changed"
             if state == ConnectionState.CONNECTED:
@@ -203,7 +217,7 @@ class NavigationSession(OpenAxisListener):
         self._feedback("navigation", state.gesture_id, state)
 
     def on_camera_pivot(self, pivot):
-        self._feedback("pivot", pivot.gesture_id, pivot.point)
+        self._feedback("pivot", pivot.gesture_id, pivot)
 
     def on_object_pose(self, pose):
         with self._lock:
@@ -225,7 +239,7 @@ class NavigationSession(OpenAxisListener):
         self._wake()
 
     def on_object_pivot(self, pivot):
-        self._feedback("object_pivot", pivot.gesture_id, pivot.point)
+        self._feedback("object_pivot", pivot.gesture_id, pivot)
 
     def native_object_changed(self):
         with self._lock:
@@ -242,6 +256,107 @@ class NavigationSession(OpenAxisListener):
                                         reason="inactive_or_superseded_gesture")
         self._wake()
 
+    def on_navigation_marker_styles(self, snapshot):
+        styles = resolve_styles(snapshot.roles)
+        with self._lock:
+            if self._closed or self._send is None or styles == self._styles:
+                return
+            self._styles = styles
+            if self._state.gesture_id is not None and not self._state.ending:
+                self._queue = deque(work for work in self._queue if work[0] != "styles")
+                self._queue.append(("styles", self._state.token, None))
+        self._wake()
+
+    def _update_reference(self, target, context, reference):
+        previous = self._references.get(target)
+        anchor_only = (previous is not None and previous.point == reference.point
+                       and previous.anchor != reference.anchor)
+        self._references[target] = reference
+        self._show_markers(target, context, reference, markers_only=anchor_only)
+
+    def _show_markers(self, target, context, reference, *, markers_only=False):
+        adapter = self.adapter if target == "camera" else self.object_adapter
+        try:
+            renderer = getattr(adapter, "show_navigation_markers", None)
+            if renderer is not None:
+                renderer(context, target, pivot_markers(reference, self._styles))
+            elif not markers_only and hasattr(adapter, "show_pivot"):
+                adapter.show_pivot(context, reference.point if reference else None)
+        except Exception:
+            log.error("Navigation %s pivot rendering failed", target, exc_info=True)
+
+    def _refresh_markers(self):
+        for target, binding in (("camera", self._context), ("object", self._object_context)):
+            reference = self._references.get(target)
+            if binding and reference and self._valid(binding[0], self._context[1] if self._context else None):
+                self._show_markers(target, binding[1], reference, markers_only=True)
+
+    def viewport_changed(self):
+        """Schedule bounds capture after resize, layout or availability changes."""
+        with self._lock:
+            if self._closed:
+                return
+            self._viewport_version += 1
+            self._viewport_pending = self._send is not None
+        self._wake()
+
+    def _report_viewport(self):
+        with self._lock:
+            self._viewport_pending = False
+            version, token, send = self._viewport_version, self._state.token, self._send
+            epoch, bound = self._state.epoch, self._context
+        def current():
+            with self._lock:
+                if self._closed or version != self._viewport_version or send is not self._send or token.epoch != self._state.epoch:
+                    return False
+                if token == self._state.token:
+                    return True
+            self.viewport_changed()
+            return False
+        if send is None:
+            return
+        value = UNAVAILABLE
+        try:
+            context = bound[1] if bound is not None else self.adapter.capture_context()
+            if not current():
+                return
+            if context is None or context is UNAVAILABLE:
+                value = {"bounds": None} if self._viewport_supported else UNAVAILABLE
+            elif not self.adapter.is_current(context):
+                if bound is not None and current():
+                    self.context_changed()
+                    return
+                value = {"bounds": None} if self._viewport_supported else UNAVAILABLE
+            else:
+                if not current():
+                    return
+                capture = self.adapter.begin_query(context)
+                if not current():
+                    return
+                value = capture.resolve("viewport.bounds")
+                if not current():
+                    return
+                if not self.adapter.is_current(context):
+                    if bound is not None and current():
+                        self.context_changed()
+                        return
+                    value = UNAVAILABLE
+            if value is not None and value is not UNAVAILABLE:
+                value = _viewport_bounds_value(value)
+        except Exception:
+            log.exception("Viewport capture failed")
+            value = UNAVAILABLE
+        if not current():
+            return
+        if value is None or value is UNAVAILABLE:
+            if not self._viewport_supported:
+                return
+            value = {"bounds": None}
+        self._viewport_supported = True
+        gesture_id = self._state.gesture_id if bound is not None and self._state.current(bound[0]) else None
+        message = ViewportBounds(bounds=value["bounds"], gesture_id=gesture_id)
+        self._submit(message, epoch, send, self._loop, token if gesture_id is not None else None, viewport_version=version)
+
     def native_camera_changed(self):
         with self._lock:
             if not self._closed and self._state.ready:
@@ -252,6 +367,8 @@ class NavigationSession(OpenAxisListener):
         with self._lock:
             effect = self._state.cancel(self._state.token, "context_changed")
         self._effect(effect)
+        if effect.kind != "cancel":
+            self.viewport_changed()
 
     def check_context(self):
         """Adapter-thread identity check for hosts without viewport-change events.
@@ -272,6 +389,7 @@ class NavigationSession(OpenAxisListener):
             if adapter_valid and self._object_context is not None:
                 adapter_valid = self.object_adapter.is_current(self._object_context[1])
         except Exception:
+            log.exception("Navigation host callback failed")
             adapter_valid = False
         with self._lock:
             current = not self._closed and self._state.current(token)
@@ -280,7 +398,7 @@ class NavigationSession(OpenAxisListener):
             self._effect(effect)
         return current and adapter_valid
 
-    def _reply(self, work, result, *, wire=True):
+    def _reply(self, work, result, *, wire=True, viewport_version=None):
         with self._lock:
             if work not in self._queries:
                 return
@@ -291,13 +409,15 @@ class NavigationSession(OpenAxisListener):
         if wire and valid_connection and work.send is not None:
             message = (Response(id=work.query.request_id, result=result) if result is not None
                        else Response(id=work.query.request_id, error=RpcError("unavailable", "Navigation context unavailable")))
-            self._submit(message, work.epoch, work.send, work.loop, work.token)
+            self._submit(message, work.epoch, work.send, work.loop, work.token, query_viewport_version=viewport_version)
 
     def _query(self, work):
         with self._lock:
             if work not in self._queries:
                 return
             bound = self._context if work.token is not None else None
+        with self._lock:
+            viewport_version = self._viewport_version
         started = self.clock()
         self._notify("query_started", query=work.query)
         try:
@@ -333,10 +453,12 @@ class NavigationSession(OpenAxisListener):
                                 self._notify("query_context", query=work.query, context=context)
                                 capture = self.adapter.begin_query(context)
                             value = capture.resolve(name)
+                    if name == "viewport.bounds" and value is not None and value is not UNAVAILABLE:
+                        value = _viewport_bounds_value(value)
                 except Exception as exc:
                     value = UNAVAILABLE
                     error = repr(exc)
-                    log.debug("Navigation fact %s failed", name, exc_info=True)
+                    log.error("Navigation fact %s failed", name, exc_info=True)
                 self._notify("fact", query=work.query, name=name, value=value, error=error,
                              duration_ms=(self.clock() - fact_started) * 1000)
                 if name == "camera.pose" and value is not None and value is not UNAVAILABLE:
@@ -356,10 +478,13 @@ class NavigationSession(OpenAxisListener):
                 object_initial = (object_capture.initial_object_observation()
                                   if object_capture is not None and self.object_observation is not None else None)
             except Exception:
+                log.exception("Navigation host callback failed")
                 object_initial = None
             try:
-                observation = capture.initial_camera_observation() if self.observation is not None else None
+                observation = (capture.initial_camera_observation()
+                               if capture is not None and self.observation is not None else None)
             except Exception:
+                log.exception("Navigation host callback failed")
                 observation = None
             with self._lock:
                 valid = (work in self._queries and work.epoch == self._state.epoch
@@ -387,13 +512,21 @@ class NavigationSession(OpenAxisListener):
                 with self._lock:
                     effect = self._state.cancel(work.token, "context_changed")
                 self._effect(effect)
-            self._reply(work, result if valid else None)
+            with self._lock:
+                viewport_first = (result.get("first") or {}).get("name") == "viewport.bounds"
+                if viewport_version != self._viewport_version:
+                    result.get("values", {}).pop("viewport.bounds", None)
+                    if viewport_first:
+                        result["first"] = None
+                elif valid and ("viewport.bounds" in result.get("values", {}) or viewport_first):
+                    self._viewport_supported = True
+            self._reply(work, result if valid else None, viewport_version=viewport_version)
             if valid:
                 self._notify("query_completed", query=work.query, result=result, duration_ms=(self.clock() - started) * 1000)
             else:
                 self._notify("query_failed", query=work.query, error="Navigation context changed", duration_ms=(self.clock() - started) * 1000)
         except Exception:
-            log.debug("Navigation fact collection failed", exc_info=True)
+            log.error("Navigation fact collection failed", exc_info=True)
             self._reply(work, None)
             self._notify("query_failed", query=work.query, error="Navigation fact collection failed", duration_ms=(self.clock() - started) * 1000)
 
@@ -403,6 +536,7 @@ class NavigationSession(OpenAxisListener):
         try:
             return self.observation(context)
         except Exception:
+            log.exception("Navigation host callback failed")
             return None
 
     def _process(self, kind, token, value):
@@ -423,12 +557,8 @@ class NavigationSession(OpenAxisListener):
             return
         context = bound[1]
         if kind == "pivot":
-            self._pivot = value
-            if hasattr(self.adapter, "show_pivot"):
-                try:
-                    self.adapter.show_pivot(context, value)
-                except Exception:
-                    log.debug("Navigation pivot display failed", exc_info=True)
+            self._pivot = value.point
+            self._update_reference("camera", context, value)
             self._release_deferred()
             return
         if kind == "pose" and self._needs_pivot():
@@ -465,6 +595,7 @@ class NavigationSession(OpenAxisListener):
             try:
                 result = self.adapter.apply_camera(context, value.pose, self._navigation, self._pivot)
             except Exception:
+                log.exception("Navigation host callback failed")
                 result = WriteResult(False)
             if perf is not None:
                 perf.applied(apply_started, self.clock(), result.success, received_at)
@@ -485,12 +616,8 @@ class NavigationSession(OpenAxisListener):
             return
         context = bound[1]
         if kind == "object_pivot":
-            self._object_pivot = value
-            if hasattr(self.object_adapter, "show_pivot"):
-                try:
-                    self.object_adapter.show_pivot(context, value)
-                except Exception:
-                    log.debug("Object pivot display failed", exc_info=True)
+            self._object_pivot = value.point
+            self._update_reference("object", context, value)
             return
         received_at = None
         with self._lock:
@@ -501,6 +628,7 @@ class NavigationSession(OpenAxisListener):
         try:
             actual = self.object_observation(context) if self.object_observation is not None else None
         except Exception:
+            log.exception("Navigation host callback failed")
             actual = None
         if perf is not None and self.object_observation is not None:
             perf.observation.add(self.clock() - started)
@@ -526,6 +654,7 @@ class NavigationSession(OpenAxisListener):
             try:
                 result = self.object_adapter.apply_object(context, value.pose, self._navigation, self._object_pivot)
             except Exception:
+                log.exception("Navigation host callback failed")
                 result = WriteResult(False)
             if perf is not None:
                 perf.applied(apply_started, self.clock(), result.success, received_at)
@@ -549,7 +678,7 @@ class NavigationSession(OpenAxisListener):
             with self._lock:
                 self._enqueue(*work)
 
-    def _submit(self, message, epoch, send, loop, token=None, delta_id=None, *, state=None):
+    def _submit(self, message, epoch, send, loop, token=None, delta_id=None, *, state=None, viewport_version=None, query_viewport_version=None):
         state = self._state if state is None else state
         if send is None or loop is None:
             return
@@ -557,6 +686,8 @@ class NavigationSession(OpenAxisListener):
         async def deliver():
             with self._lock:
                 valid = epoch == self._state.epoch and not self._closed
+                if viewport_version is not None:
+                    valid = valid and viewport_version == self._viewport_version and (token is None or self._state.current(token))
                 if delta_id is not None:
                     valid = valid and state.current(token) and state.pending_id == delta_id
             if not valid:
@@ -569,11 +700,17 @@ class NavigationSession(OpenAxisListener):
                             return
                         if delta_id is not None and (not state.current(token) or state.pending_id != delta_id):
                             return
+                        if query_viewport_version is not None and query_viewport_version != self._viewport_version and isinstance(outgoing, Response) and outgoing.result is not None:
+                            result = dict(outgoing.result)
+                            result["values"] = {k: v for k, v in result.get("values", {}).items() if k != "viewport.bounds"}
+                            if (result.get("first") or {}).get("name") == "viewport.bounds":
+                                result["first"] = None
+                            outgoing = Response(id=outgoing.id, result=result)
                     await send(outgoing)
             except Exception:
                 with self._lock:
                     effect = (state.send_failed(token, delta_id) if delta_id is not None
-                              else state.cancel(token, "navigation_reply_send_failed") if token is not None
+                              else state.cancel(token, "navigation_reply_send_failed") if token is not None and viewport_version is None
                               else None)
                 if effect:
                     self._effect(effect, state=state)
@@ -581,7 +718,7 @@ class NavigationSession(OpenAxisListener):
         try:
             loop.call_soon_threadsafe(lambda: asyncio.create_task(deliver()))
         except RuntimeError:
-            if token is not None:
+            if token is not None and viewport_version is None:
                 with self._lock:
                     effect = state.cancel(token, "navigation_send_unavailable")
                 self._effect(effect, state=state)
@@ -601,6 +738,9 @@ class NavigationSession(OpenAxisListener):
                 if epoch == self._state.epoch and self._state.generation == effect.token.generation + 1:
                     self._cleanup = True
                     self._cleanup_reason = effect.reason
+                    if effect.reason == "context_changed":
+                        self._viewport_version += 1
+                        self._viewport_pending = send is not None
                 self._queue = deque(w for w in self._queue if w[1] != effect.token)
                 retired = [q for q in self._queries if q.token == effect.token]
         for work in retired:
@@ -652,16 +792,11 @@ class NavigationSession(OpenAxisListener):
                 if diagnostic is not None:
                     self._notify("output_rejected", **diagnostic)
                 if cleanup:
-                    if self._context and hasattr(self.adapter, "show_pivot"):
-                        try:
-                            self.adapter.show_pivot(self._context[1], None)
-                        except Exception:
-                            log.debug("Navigation pivot cleanup failed", exc_info=True)
-                    if self._object_context and hasattr(self.object_adapter, "show_pivot"):
-                        try:
-                            self.object_adapter.show_pivot(self._object_context[1], None)
-                        except Exception:
-                            log.debug("Object pivot cleanup failed", exc_info=True)
+                    if self._context:
+                        self._show_markers("camera", self._context[1], None)
+                    if self._object_context:
+                        self._show_markers("object", self._object_context[1], None)
+                    self._references.clear()
                     self._object_context = None
                     self._object_pivot = None
                     self._context = None
@@ -676,6 +811,11 @@ class NavigationSession(OpenAxisListener):
                     self._ui_gesture = active
                     self._notify("gesture_started", gesture_id=active[1])
                 with self._lock:
+                    viewport_pending = self._viewport_pending
+                if viewport_pending:
+                    self._report_viewport()
+                    continue
+                with self._lock:
                     work = self._queue.popleft() if self._queue else None
                     if work is None and self._state.ending:
                         self._performance.finish("motion_end", self.clock())
@@ -688,6 +828,8 @@ class NavigationSession(OpenAxisListener):
                 kind, token, value = work
                 if kind == "query":
                     self._query(value)
+                elif kind == "styles":
+                    self._refresh_markers()
                 else:
                     self._process(kind, token, value)
         finally:
@@ -703,6 +845,8 @@ class NavigationSession(OpenAxisListener):
             if self._closed:
                 return
             self._closed = True
+            self._viewport_pending = False
+            self._viewport_version += 1
             self._performance.finish("closed", self.clock())
             self._state.connection()
             self._object_state.connection()

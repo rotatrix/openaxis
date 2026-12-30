@@ -55,6 +55,8 @@ export class CanvasNavigationAdapter implements NavigationAdapter<CanvasView> {
         case 'document.id': return 'workflow-diagram';
         case 'world.orientation': return { forward: [0, 0, -1], up: [0, 1, 0], handedness: 'right' };
         case 'camera.pose': return pose;
+        // DOM offsets do not locate the native browser client area.
+        case 'viewport.bounds': return UNAVAILABLE;
         case 'viewport.aspect': return aspect;
         case 'viewport.cursor': return cursor ?? UNAVAILABLE;
         default: return UNAVAILABLE;

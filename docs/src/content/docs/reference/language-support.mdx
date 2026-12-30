@@ -7,22 +7,24 @@ import { Tabs, TabItem, Code } from '@astrojs/starlight/components';
 
 ## Release status
 
-OpenAxis 1.0 is **Release Candidate 1**. The wire identifier is `openaxis/1.0`;
-package versions use each ecosystem's RC notation. This site documents the current
-repository implementation, which may be newer than a package published to a registry.
-Match examples and package source to the same revision while 1.0 is unreleased.
+This reference covers **OpenAxis SDK 1.1.0** for Python, C#, TypeScript and C++.
+All four SDKs support [OpenAxis protocol 1.1](/spec/) and send `openaxis/1.0`
+in the connection handshake. Match examples to the SDK package version.
 
 ## Rotatrix compatibility
 
-OpenAxis 1.0 and later require **Rotatrix 1.6.0 or newer**. For the current
-OpenAxis 1.x protocol, all four SDKs connect using `openaxis/1.0`.
-The minimum Rotatrix version does not establish support for future protocol
-majors; those need an explicitly compatible server release.
+OpenAxis protocol 1.x requires **Rotatrix 1.6.0 or newer**. Support for
+optional features depends on the driver version.
 
-SDK package versions identify the application-facing API, independently of
-Rotatrix and protocol versions. See [Versioning](#versioning) below. Compatibility
-with a host application such as a CAD tool also depends on its integration and
-runtime; consult that integration's supported application versions.
+OpenAxis SDK 1.1.0 targets **Rotatrix 1.7.0-beta.2** as the
+first driver release to supply separate pivot and zoom-anchor markers and
+use a pick's `bounds_path` for adaptive Orbit framing. Earlier drivers can
+still supply a single pivot. A missing separate anchor is expected with
+those drivers.
+
+Each SDK package has its own [version](#versioning). For compatibility with
+a host application such as a CAD tool, check the integration's supported
+application versions and runtime requirements.
 
 <a id="implemented"></a>
 
@@ -37,13 +39,17 @@ models and API spelling follow their programming languages.
 | Connection supervision and metadata replay | `OpenAxisConnectionManager` | `OpenAxisConnectionManager` | `OpenAxisConnectionManager` | `OpenAxisConnectionManager` |
 | Synchronous native application session | Available | Available | Available | Available |
 | Camera and optional object streams | Available | Available | Available | Available |
+| Viewport position reporting and hierarchical pick bounds | Available, sync/async | Available | Available, sync/async | Available |
+| [Viewport samples](/reference/navigation-hosts/#capture-the-drawing-area) | Portable, Win32, AppKit, Xlib | Portable, Win32, AppKit, Xlib | Portable, host-supplied geometry | Portable, Win32, AppKit, optional Xlib |
+| Object anchor, resolved marker styles, target-neutral rendering and RGBA rasterization | Sync camera/object and async camera | Sync camera/object | Sync and async camera/object | Sync camera/object |
 | Rigid object comparison | `compare_object` | Object comparison callback | `compareObjectPoses` | `compare_object_poses` / callback |
 | Awaitable application camera operations | `AsyncNavigationSession` | No dedicated async application session | `AsyncNavigationSession` | Not implemented |
 | Awaitable application object operations | Not implemented | Not implemented | Optional `objectAdapter` on `AsyncNavigationSession` | Not implemented |
 | Application scheduling | Required scheduler for synchronous session | Required scheduler | Default event-loop scheduler or supplied scheduler | Required native `Scheduler` |
 | Observation/correction diagnostics | Callback `(event, **values)` | `NavigationObserver` virtual methods | Typed `onEvent({ event, values })` or legacy `(event, values)` | `on_event(const NavigationEvent&)`; legacy `diagnostics` callback |
-| Three.js OrbitControls adapter | — | — | Available | — |
+| Three.js OrbitControls adapter | â€” | â€” | Available | â€” |
 | Shared diagnostic collector/presentation | `NavigationDiagnostics` | `NavigationDiagnostics` | `NavigationDiagnostics` | `NavigationDiagnostics` |
+| Numbered hierarchy bounds in diagnostics | Available | Available | Available | Available |
 | Diagnostic refresh deadline | `expires_at` | `ExpiresAt` | `expiresAt` | `expires_at` |
 | Pose value representation | `CameraPose` / `ObjectPose` dataclasses | Immutable geometry/navigation structs | Structural objects with `t`, `r`, projection fields | `Pose` value struct |
 | Completion of native writes | Synchronous, or awaited in async variant | Synchronous adapter callback | Synchronous, or awaited in async variant | Synchronous; optional realized pose |
@@ -51,6 +57,34 @@ models and API spelling follow their programming languages.
 An asynchronous WebSocket transport does **not** imply asynchronous native application
 callbacks. For example, returning a Promise from TypeScript `applyPose` is not
 supported by its synchronous `NavigationSession` contract; use `AsyncNavigationSession`.
+
+<a id="demo-coverage-11-draft"></a>
+
+## Demo coverage
+
+All four SDKs supply each distinct world-space box once, with every matching
+`bounds_path` wire index and named bound in its label.
+
+The four 3D demos display a lime pivot disc and an outlined cyan anchor crosshair
+by default. Each demo reports the picked object's bounds as its single path entry
+and provides the scene bounds through the separate `model.bounds` fact.
+Sketchfab displays both markers. Its pick API supplies only
+a surface point.
+
+The three native 3D demos measure the full drawable on Windows in physical
+client pixels and on macOS in desktop points. On Linux, GLFW and Panda3D
+supply X11 identity when available. Raylib supplies dimensions only on Linux.
+The current Rotatrix Linux overlay needs a resolvable X11 window and process.
+Native Wayland client geometry alone cannot place the overlay.
+
+TypeScript has no built-in native window bindings. An embedding host can
+pass measurements to the portable helpers. Native capture would require a
+host bridge or an add-on.
+
+Browser demos leave `viewport.bounds` unavailable: DOM offsets and browser window
+positions do not establish the native client-area origin. In-app feedback still
+works. The axis-streaming, object-only, rotation-only and 2D examples retain their
+focused behavior; they do not fabricate surface picks or geometry ancestry.
 
 ## Public imports
 
@@ -110,6 +144,25 @@ or is cancelled, including while final queued cleanup is pending.
 
 ## Implementation boundaries
 
+In 1.1.0, all four SDKs recover if the connection closes during an explicit
+metadata refresh. A delayed refresh cannot close a replacement connection.
+Provider and validation errors still propagate to explicit callers. Python and
+C# preserve caller cancellation. Integrations pinned to OpenAxis SDK 1.0 RC1 still need to
+handle connection loss at the host event boundary.
+
+The SDKs isolate asynchronous host callback failures. Python (sync and async),
+C# and TypeScript now report previously silent navigation observer, context,
+observation, pivot and write failures. Failed writes retain
+their failure/cancellation outcome. Log callback failures use a fallback destination
+so other sinks still receive the original message. Regression coverage includes
+metadata retirement/reconnect, stale refreshes, provider errors, cancellation where
+supported, and contained callback diagnostics. This does not establish native
+modal-dialog scheduling or device acceptance on every platform.
+
+C++ additionally isolates raw asynchronous client callbacks and RPC completions.
+Direct synchronous request/cancel callback errors and host scheduler enqueue errors
+remain caller-visible after bookkeeping is restored.
+
 SDK conformance establishes shared state behavior, not native camera precision,
 picking quality, rendering performance or application compatibility. Use the
 [integration checklist](/guide/validation/) in the actual host.
@@ -125,7 +178,7 @@ while observations were unavailable. See [reconciliation](/concepts/reconciliati
 
 ## Local connection security
 
-The RC endpoint does not authenticate clients, pair devices or allowlist browser
+The endpoint does not authenticate clients, pair devices or allowlist browser
 origins. The native plaintext endpoint is restricted to loopback. Browser access
 prompts are not OpenAxis authentication. Read the specification's
 [security considerations](/spec/#12-security-and-privacy-considerations) before configuring
@@ -185,6 +238,24 @@ identifier. The specification defines
 Use capability declarations and `unsupported` RPC responses to determine optional
 feature availability.
 
+<a id="compatibility-with-10-rc1"></a>
+
+### Compatibility with OpenAxis SDK 1.0 RC1
+
+All four SDKs support point-only camera and object adapters from the 1.0 RC.
+Each adapter can opt into styled navigation markers independently. C# adapters
+implement `INavigationMarkerRenderer` and C++ adapters publicly inherit
+`openaxis::NavigationMarkerRenderer` alongside their existing adapter interface.
+See [styled navigation markers](/reference/navigation-hosts/#camera-feedback).
+
+The C++ SDK is distributed as source and statically linked into the integration.
+Upgrading the SDK uses the normal compile-and-link workflow. Existing compiled
+integrations retain their embedded SDK and continue to interoperate with newer
+compatible servers; updating Rotatrix alone requires no integration rebuild.
+Existing `CameraPivot{gesture_id, point}` initialization still works. When upgrading
+source that uses two-element structured bindings of `CameraPivot`, add a third
+binding for `anchor` or use named member access.
+
 ## Connection version metadata
 
 All SDK clients automatically send `sdk.name` and `sdk.version` in `hello`.
@@ -196,5 +267,16 @@ Integrations should supply their own optional version through `client_version`
 argument (C#). Supply the application version through `Target.app_version`
 (Python), `target.app_version` (TypeScript/C++), or `Target.AppVersion` (C#).
 On the wire these are always `client_version` and `target.app_version`.
+Each SDK also logs the same handshake metadata before connecting, through its
+existing diagnostic logging route. Logger configuration needs no duplicate
+version arguments; existing callers retain their current APIs.
 Versions are non-empty opaque diagnostic strings; omit unavailable values.
 They do not affect target matching, authentication, or capability negotiation.
+
+## Rotatrix Integration kit
+
+The [Rotatrix Integration kit](/guide/rotatrix-integration/) provides the manager
+API and packaging CLI in Python. Rotatrix executes managers in its Python worker
+process; the application component can use any language, including the C#, C++,
+Python and TypeScript OpenAxis SDKs. This manager API is specific to Rotatrix's
+installation workflow and is separate from OpenAxis navigation and transport APIs.

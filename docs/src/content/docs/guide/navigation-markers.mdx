@@ -1,0 +1,258 @@
+---
+title: Display navigation markers
+description: Show the server-selected pivot and zoom anchor in your application viewport.
+---
+
+import { Tabs, TabItem, Code } from '@astrojs/starlight/components';
+import cppSource from '../../../../../examples/cpp_demo_3d_app/integration.hpp?raw';
+import SourceLink from '../../../components/SourceLink.astro';
+import typescriptSource from '../../../../../examples/typescript_demo_3d_app/integration.ts?raw';
+import integrationSource from '../../../../../examples/python_demo_3d_app/integration.py?raw';
+import csharpSource from '../../../../../examples/csharp_demo_3d_app/MyOpenAxisIntegration.cs?raw';
+import pythonRenderer from '../../../../../examples/python_demo_3d_app/application.py?raw';
+import csharpRenderer from '../../../../../examples/csharp_demo_3d_app/RaylibWindow.cs?raw';
+import typescriptRenderer from '../../../../../examples/typescript_demo_3d_app/marker-layer.ts?raw';
+import cppRenderer from '../../../../../examples/cpp_demo_3d_app/application.cpp?raw';
+
+When you orbit a model with Rotatrix, the **pivot** marker shows the point your
+view rotates around. The **zoom anchor** marks the point your zoom is aimed at.
+With the standard styles, these appear as a green disc and a cyan crosshair in
+the application viewport during supported OpenAxis Navigation gestures.
+
+![A green pivot disc is partly covered by a cube face. The covered part is faint and the exposed part is fully visible.](/screenshots/pivot-partially-occluded.png)
+
+The two markers can point to different places. For example, the pivot can be
+inside a part so that you can orbit around it, while the anchor sits on a surface
+detail you want to zoom into. You may see just the pivot when the two
+points coincide or the gesture has no separate zoom anchor. To see the markers
+in action, run one of the 3D demos and orbit and zoom around a cube.
+[Getting started with the demos](/getting-started/quickstart/)
+
+For driver support for the separate zoom anchor, see
+[Rotatrix compatibility](/reference/language-support/#rotatrix-compatibility).
+
+Start with an application that receives camera poses through a Navigation
+adapter. The [integration walkthrough](/getting-started/walkthrough/) shows
+how to set one up.
+
+## Where marker styles come from
+
+The navigation server can supply marker styles over the OpenAxis connection.
+The SDK resolves a style for each marker and passes it to your application
+through the styled marker callback. The SDK falls back to a standard style for
+each role without a valid server style and refreshes visible markers when their
+styles change.
+Render the supplied style with the SDK's rasterizer to pick up changes to
+colors, sizes, and supported shapes without changing your application code.
+[Marker callback](/reference/navigation-hosts/#camera-feedback)
+
+## Pivot display
+
+Implement the styled marker callback on the adapter that owns the viewport.
+`NavigationSession` delivers the complete marker set for the captured context
+and target. Replace the set on each callback and clear that target when the set
+is empty. These examples use the adapters in the runnable 3D demos.
+
+<Tabs syncKey="sdk-language">
+<TabItem label="Python">
+
+The `NavigationSession` calls `MyNavigationAdapter.show_navigation_markers()` with
+the captured `MyApplication` as `context`, the camera target, and a complete marker tuple. An empty tuple clears that target.
+
+<Code lang="python" code={integrationSource.slice(integrationSource.indexOf('    def show_navigation_markers('), integrationSource.indexOf('class MyQueryCapture:')).replace(/^ {4}/gm, '').trim()} />
+
+<SourceLink file="python_demo_3d_app/integration.py" symbol="MyNavigationAdapter.show_navigation_markers" />
+
+The application's `replace_navigation_markers()` stores the new set for drawing
+in the captured viewport.
+
+</TabItem>
+<TabItem label="C#">
+
+<Code lang="csharp" code={csharpSource.slice(csharpSource.indexOf("    public void ShowNavigationMarkers("), csharpSource.indexOf("public sealed class MyQueryCapture")).replace(/\r?\n}\s*$/, '').replace(/^ {4}/gm, '').trim()} />
+
+<SourceLink file="csharp_demo_3d_app/MyOpenAxisIntegration.cs" symbol="MyNavigationAdapter.ShowNavigationMarkers" />
+
+Both `MyNavigationAdapter` and `MyObjectAdapter` implement `INavigationMarkerRenderer`.
+The demo stores the full list for each binding and projects each marker's world
+point into the view. Raylib draws `marker.Style.Triangles()` at the viewport's
+logical pixel scale. An empty list clears only the indicated binding.
+
+</TabItem>
+<TabItem label="TypeScript">
+
+`MyNavigationAdapter.showNavigationMarkers()` replaces one target's marker
+set in the captured viewport. Each marker carries its world point, role, and
+resolved style. Rasterize the style at the display pixel ratio and draw the
+bitmap at its logical width and height. An empty array clears that target.
+
+<Code lang="typescript" code={typescriptSource.slice(typescriptSource.indexOf('  showNavigationMarkers(context: MyApplication'), typescriptSource.indexOf('// #endregion camera')).replace(/\r?\n}\s*$/, '').replace(/^ {2}/gm, '').trim()} />
+
+<SourceLink file="typescript_demo_3d_app/integration.ts" symbol="MyNavigationAdapter.showNavigationMarkers" />
+
+</TabItem>
+<TabItem label="C++">
+
+The camera adapter copies the marker vector for the captured generation. The
+first marker supplies the pivot for the native orbit controls. An empty vector
+clears that generation's camera markers. The object adapter keeps its own marker
+set for the captured mesh and edit generation.
+
+<Code lang="cpp" code={cppSource.slice(cppSource.indexOf('    void show_navigation_markers('), cppSource.indexOf('\n};', cppSource.indexOf('    void show_navigation_markers('))).replace(/^ {4}/gm, '').trim()} />
+
+[C++ reference integration](/source/cpp_demo_3d_app/integration.hpp/).
+
+</TabItem>
+</Tabs>
+
+### Displaying a separate anchor
+
+Use the accepted pivot and anchor from the callback. While an asynchronous
+repick is pending, keep drawing the last pair delivered by the SDK. Keep
+distinct world points even if they project to the same pixel. The SDK supplies
+only the pivot when the two points coincide. Apply camera poses through the
+adapter's pose method independently of marker drawing.
+
+## Draw in the captured viewport
+
+Project each world point into the viewport and center the screen-facing
+glyph on that projection. Use the resolved style to make an RGBA bitmap or
+draw the shape with your renderer.
+[Wire styles and defaults](/spec/#872-navigationmarker_styles-server--client)
+
+Keep the artwork at its nominal logical size and apply the current viewport
+scale for framebuffer drawing. Clip to the bound viewport and keep the overlay
+outside scene picking, bounds, undo and saved content. Give diagnostics their
+own visibility control.
+
+Draw the marker even when it is behind geometry so users can still locate it.
+Fade only the part behind the geometry to show which part is covered. Use your
+host's equivalent effect where available. The Panda3D demo uses two depth
+tests. One draws the parts at the scene surface or closer to the camera at
+full opacity. The other draws the parts farther away at 20% opacity. Neither
+pass writes depth, so both test against the same scene. If scene depth is
+unavailable, draw the marker over the scene at full opacity.
+
+## Verification
+
+Orbit and zoom around a part. Check that the disc marks the center of rotation,
+the crosshair marks the zoom target when it is separate, and both glyphs keep
+their logical size through zoom and display-scale changes. Try a style-only
+update and an anchor-only update. End or replace the gesture and confirm that
+markers clear from the old viewport, including when a repick is still pending.
+Toggle diagnostics and confirm that the navigation markers remain independent.
+
+## Standard marker artwork
+
+Older adapters that use the point-only pivot callback draw the pivot with
+their own artwork. The appearances below are a reference for clients that
+draw the standard markers locally.
+
+### Pivot marker appearance
+
+The standard pivot is a green disc with a black rim, 11 logical pixels across.
+
+### Anchor appearance
+
+The standard anchor has four bright cyan ticks around an open center. The opening
+keeps the point of interest visible, and a one-pixel black outline helps the
+ticks stand out on light surfaces. The outlined crosshair spans 11 logical
+pixels. It stays upright in the view on sloping faces and in open spaces such as
+the center of a hole. Both markers keep their on-screen size as you zoom.
+
+## RGBA bitmap contract
+
+Use the SDK rasterizer when your renderer draws navigation markers as textures.
+The bitmap owns its pixels, which are tightly packed top-to-bottom RGBA8 in
+sRGB with straight alpha. Use its integer device-pixel dimensions to allocate
+the texture and its nominal logical dimensions to size the marker in the view.
+Cache by style and scale. If you draw native geometry, apply the viewport scale
+once when converting logical pixels to framebuffer pixels.
+
+The logical side is twice the sum of outer colored radius and outline width. For a crosshair, allow at least half the one-pixel tick width as the colored radius.
+For positive finite scale, center the artwork in a square whose integer side is
+the ceiling of the logical side times scale. Draw the image at its nominal
+logical size. The default pivot uses 11, 14 and 22 device pixels at 1×, 1.25×
+and 2×. Check the **256-device-pixel side limit** before allocating the buffer
+(at most 262144 bytes). Invalid or oversized requests raise a local rasterization
+error. The style remains available for native drawing.
+
+The rasterizer samples each device pixel at the centers of a uniform 4×4 grid.
+It tests each sample against radial bands for a disc or ring, or against tick
+rectangles for a crosshair. Every radial band includes its inner radius and
+excludes its outer radius. For a ring, the
+transparent hole ends at max(0, inner radius minus outline width). For a disc,
+fill starts at the center. Average sRGB bytes over covered samples only. Alpha
+is 255 times the covered fraction of all 16 samples. Round each channel to the
+nearest integer with half rounded up. Uncovered pixels are transparent black.
+The shared `fixtures/openaxis-1.0/markers.json` samples include a partially
+covered colored outline to distinguish straight from premultiplied output.
+
+The snippets show where each demo consumes the style. Panda3D and Three.js
+upload bitmaps. Raylib and OpenGL draw native triangles.
+
+<Tabs syncKey="sdk-language">
+<TabItem label="Python">
+
+`marker.style.rasterize(pixel_ratio)` returns a `MarkerBitmap` with
+device-pixel `width` and `height`, nominal `logical_width` and
+`logical_height`, and immutable `pixels`. To draw native geometry, read
+the style fields directly.
+
+When the Panda3D demo creates a marker, it rasterizes the style at the
+viewport scale and uploads the result to a texture.
+
+<Code lang="python" code={pythonRenderer.slice(pythonRenderer.indexOf('        bitmap = style.rasterize(ratio)'), pythonRenderer.indexOf('        texture.set_minfilter(Texture.FT_linear)')).replace(/^ {8}/gm, '').trim()} />
+
+<SourceLink file="python_demo_3d_app/application.py" symbol="MyApplication._make_marker" />
+
+</TabItem>
+<TabItem label="C#">
+
+`marker.Style.Rasterize(pixelRatio)` returns a `MarkerBitmap` with
+device-pixel `Width` and `Height`, nominal `LogicalWidth` and
+`LogicalHeight`, and `byte[] Pixels`.
+
+The raylib demo uses `style.Triangles()` to get colored fill and outline
+triangles centered on the projected point in logical pixels. In this draw
+loop, `Vertex` places each vertex in the camera-facing marker plane and
+`Ink` applies the pass opacity.
+
+<Code lang="csharp" code={csharpRenderer.slice(csharpRenderer.indexOf('            foreach (var triangle in style.Triangles())'), csharpRenderer.indexOf('    static Color Tone(')).replace(/\r?\n        }\s*\r?\n    }\s*$/, '').replace(/^ {12}/gm, '').trim()} />
+
+<SourceLink file="csharp_demo_3d_app/RaylibWindow.cs" symbol="MyApplication.Discs" />
+
+</TabItem>
+<TabItem label="TypeScript">
+
+`marker.style.rasterize(pixelRatio)` returns a `MarkerBitmap` with
+device-pixel `width` and `height`, nominal `logicalWidth` and
+`logicalHeight`, and `pixels` as a `Uint8Array`. If you draw the crosshair
+directly, `marker.style.tickLayers()` supplies its fill and outline rectangles.
+
+The Three.js demo calls `markerBitmap`, a wrapper that caps the raster scale
+to fit the SDK limit. It uploads the bitmap and sizes the marker plane from
+the logical dimensions.
+
+<Code lang="typescript" code={typescriptRenderer.slice(typescriptRenderer.indexOf('  const bitmap = markerBitmap(style, ratio);'), typescriptRenderer.indexOf('  const group = new THREE.Group();')).replace(/^ {2}/gm, '').trim()} />
+
+<SourceLink file="typescript_demo_3d_app/marker-layer.ts" symbol="createCard" />
+
+</TabItem>
+<TabItem label="C++">
+
+`marker.style.rasterize(pixel_ratio)` returns an `openaxis::MarkerBitmap` with
+device-pixel `width` and `height`, nominal `logical_width` and
+`logical_height`, and `pixels` as a `std::vector<std::uint8_t>`.
+
+The OpenGL demo gets its geometry from `marker.style.triangle_layers()`.
+Each layer supplies a color and vertices in consecutive triples. Within each
+depth pass, the `at` helper places vertices on the camera-facing plane and the
+demo draws the layer at the opacity for that pass.
+
+<Code lang="cpp" code={cppRenderer.slice(cppRenderer.indexOf('            const auto layers = marker.style.triangle_layers();'), cppRenderer.indexOf('\n        }', cppRenderer.indexOf('            const auto layers = marker.style.triangle_layers();'))).replace(/^ {12}/gm, '').trim()} />
+
+<SourceLink file="cpp_demo_3d_app/application.cpp" />
+
+</TabItem>
+</Tabs>

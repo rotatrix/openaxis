@@ -1,11 +1,11 @@
 # OpenAxis for Python
 
-Python client SDK for OpenAxis 1.0. Requires Python 3.11 or newer.
+Python client SDK for OpenAxis protocol 1.1. Requires Python 3.11 or newer.
 
 ## Installation
 
 ```sh
-python -m pip install --pre openaxis
+python -m pip install openaxis
 ```
 
 See [SDK installation](https://openaxis.rotatrix.com/guide/sdk-installation/#python)

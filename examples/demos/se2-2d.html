@@ -41,6 +41,8 @@
             case "document.id": return "demo-se2-2d";
             case "world.orientation": return { forward: [0, 0, -1], up: [0, 1, 0], handedness: "right" };
             case "camera.pose": return { t: [0, 0, 10], r: [0, 0, 0], ortho_extent: (GRID + 2) * canvas.height / Math.min(canvas.width, canvas.height) };
+            // DOM offsets do not locate the native browser client area.
+            case "viewport.bounds": return UNAVAILABLE;
             case "viewport.aspect": return canvas.width / canvas.height;
             case "camera.view_target": return [...objectPose.t];
             default: return UNAVAILABLE;

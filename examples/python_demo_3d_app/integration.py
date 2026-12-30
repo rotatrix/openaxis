@@ -10,6 +10,7 @@ from openaxis.navigation_diagnostics import NavigationDiagnostics, COLORS
 from openaxis.logging import configure_logging
 from openaxis.client import OpenAxisClient
 from openaxis.connection_manager import OpenAxisConnectionManager, ConnectionMetadata, ConnectionManagerState
+from openaxis.markers import NavigationMarker, NavigationTarget
 from openaxis.navigation import UNAVAILABLE
 from openaxis.navigation_session import NavigationSession, WriteResult, compare, compare_object
 from openaxis.types import CameraPose, ObjectPose, Target
@@ -61,8 +62,8 @@ class MyNavigationAdapter:
         context.set_camera(MyCamera(desired.t, desired.r, desired.fov, desired.ortho_extent))
         return WriteResult(True, self.read(context))
 
-    def show_pivot(self, context, point):
-        context.set_pivot_marker(point)
+    def show_navigation_markers(self, context, target: NavigationTarget, markers: tuple[NavigationMarker, ...]) -> None:
+        context.replace_navigation_markers(context, target, markers)
 
 
 class MyQueryCapture:
@@ -70,6 +71,8 @@ class MyQueryCapture:
         self.app, self.camera = app, camera
         self.width, self.height = app.get_viewport_size()
         self.cursor = app.get_cursor_position()
+        self.viewport_sample = app.viewport_sample
+        self._model = None
 
     def initial_camera_observation(self):
         return self.camera
@@ -82,13 +85,21 @@ class MyQueryCapture:
         if name == 'navigation.translation_scale':
             # World units per quarter ball turn in Rotatrix at unit gain.
             return 4.0
+        if name == 'viewport.bounds':
+            return self.viewport_sample.fact() if self.viewport_sample is not None else UNAVAILABLE
         if name == 'viewport.aspect':
+            if self.viewport_sample and self.viewport_sample.rect:
+                return self.viewport_sample.rect.width / self.viewport_sample.rect.height
             return self.width / self.height
         if name == 'viewport.cursor':
             return UNAVAILABLE if self.cursor is None else (
                 2*self.cursor[0]/self.width - 1, 1 - 2*self.cursor[1]/self.height)
-        if name in ('model.bounds', 'selection.bounds'):
-            return bounds_value(self.app.get_bounds(name == 'selection.bounds'))
+        if name == 'model.bounds':
+            if self._model is None:
+                self._model = bounds_value(self.app.get_bounds())
+            return self._model
+        if name == 'selection.bounds':
+            return bounds_value(self.app.get_bounds(True))
         if name in ('pick.cursor', 'pick.cursor.selection',
                     'pick.viewport_center', 'pick.viewport_center.selection'):
             pixel = self.cursor if name.startswith('pick.cursor') else (self.width/2, self.height/2)
@@ -98,7 +109,9 @@ class MyQueryCapture:
             hit = self.app.pick(pixel, selection_only=name.endswith('.selection'))
             if hit is not None:
                 _, point, box = hit
-                return {'point': point, 'bounds': bounds_value((box.minimum, box.maximum)), 'markerPosition': pixel}
+                bounds = bounds_value((box.minimum, box.maximum))
+                path = [{'bounds': bounds}]
+                return {'point': point, 'bounds': bounds, 'bounds_path': path, 'markerPosition': pixel}
             return {'markerPosition': pixel}
         return UNAVAILABLE
 
@@ -124,8 +137,8 @@ class MyObjectAdapter:
         self.app.set_object_pose(context.index,MyObjectPose(desired.t,desired.r))
         return WriteResult(True,self.read(context))
 
-    def show_pivot(self, context, point):
-        self.app.set_pivot_marker(point, object_marker=True)
+    def show_navigation_markers(self, context, target: NavigationTarget, markers: tuple[NavigationMarker, ...]) -> None:
+        self.app.replace_navigation_markers(context, target, markers)
 
 
 class MyObjectCapture:
@@ -172,12 +185,14 @@ class MyOpenAxisIntegration:
                                             context_key=lambda context: app)
         object_adapter = MyObjectAdapter(app)
         session = NavigationSession(client, adapter, scheduler, observation=adapter.read, diagnostics=diagnostics,
+                                    reports_viewport_bounds=True,
                                     object_adapter=object_adapter, object_observation=object_adapter.read,
                                     comparison=compare_camera_pose, object_comparison=compare_object_pose)
         app.toggle_diagnostics = lambda: diagnostics.set_enabled(not diagnostics.enabled)
         app.diagnostic_frame = lambda: diagnostics.presentation()
         app.diagnostics_enabled = lambda: diagnostics.enabled
         app.diagnostic_colors = COLORS
+        app.on_viewport_changed = session.viewport_changed
         app.on_camera_changed = session.native_camera_changed
         app.on_object_changed = session.native_object_changed
     
@@ -233,6 +248,7 @@ class MyOpenAxisIntegration:
         self.session.drain()
         self.app.on_object_changed = lambda: None
         self.app.on_operation_changed = lambda: None
+        self.app.on_viewport_changed = lambda: None
         self.app.on_camera_changed = lambda: None
         self.app.toggle_diagnostics = lambda: None
         self.app.diagnostic_frame = lambda: None

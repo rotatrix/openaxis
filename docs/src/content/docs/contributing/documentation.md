@@ -126,9 +126,9 @@ operations explicitly. Distinguish UI recommendations from protocol requirements
 
 Use `/getting-started/` for the introductory reading path, `/guide/` for
 implementation tasks, `/concepts/` for explanations, and `/reference/` for exact
-contracts. `/recommendations/` holds recommendations and tradeoffs that integrations can
-adapt to their host. State clearly when advice is a recommendation rather than a
-protocol or SDK requirement. Contributor workflows belong under `/contributing/`.
+contracts. Include host-specific recommendations with the task they support and
+distinguish them from protocol and SDK requirements. Contributor workflows belong
+under `/contributing/`.
 
 These sections organize reader needs; they do not require every page to be a
 tutorial. A runnable example supplies working source, a walkthrough explains it,

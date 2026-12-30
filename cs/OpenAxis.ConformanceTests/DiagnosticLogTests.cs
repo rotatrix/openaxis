@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using System.Linq;
 using System.Collections.Generic;
 using OpenAxis.Diagnostics;
+using OpenAxis.Client;
 
 namespace OpenAxis.ConformanceTests
 {
@@ -29,6 +30,32 @@ namespace OpenAxis.ConformanceTests
                 using (var fixture = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "fixtures", "logging.json"))))
                 {
                     var f = fixture.RootElement;
+                    using (var metadataLog = DiagnosticLog.Configure("metadata", root))
+                    {
+                        Check(!metadataLog.SessionHeader.Contains("unknown"));
+                        var records = new List<string>();
+                        metadataLog.Message += (_, message) => records.Add(message);
+                        var metadata = f.GetProperty("client_metadata");
+                        foreach (var versioned in new[] { true, false, true })
+                        {
+                            var client = new OpenAxis.Client.OpenAxisClient(metadata.GetProperty("client_name").GetString()!,
+                                url: "invalid uri", clientVersion: versioned ? metadata.GetProperty("client_version").GetString() : null,
+                                target: versioned ? new Target { App = "CAD", AppVersion = "2027.1" } : null);
+                            try { client.ConnectAsync().GetAwaiter().GetResult(); throw new Exception("Expected invalid URI"); }
+                            catch (UriFormatException) { }
+                            using var declared = JsonDocument.Parse(records.Last().Split(new[] { "OpenAxis client metadata: " }, StringSplitOptions.None)[1]);
+                            var hello = declared.RootElement;
+                            Check(hello.GetProperty("client_name").GetString() == metadata.GetProperty("client_name").GetString());
+                            Check(hello.GetProperty("sdk").GetProperty("version").GetString() == SdkVersion.Value);
+                            Check(hello.TryGetProperty("client_version", out var version) == versioned);
+                            Check(hello.TryGetProperty("target", out var target) == versioned);
+                            if (versioned)
+                            {
+                                Check(version.GetString() == metadata.GetProperty("client_version").GetString());
+                                Check(target.GetProperty("app_version").GetString() == metadata.GetProperty("target").GetProperty("app_version").GetString());
+                            }
+                        }
+                    }
                     var now = DateTimeOffset.FromUnixTimeMilliseconds(f.GetProperty("epoch_ms").GetInt64()).ToOffset(TimeSpan.FromMinutes(f.GetProperty("offset_minutes").GetInt32()));
                     Directory.CreateDirectory(root);
                     for (var i = 1; i <= 12; i++) {
@@ -40,7 +67,7 @@ namespace OpenAxis.ConformanceTests
                         Check(expected.SequenceEqual(Directory.GetFiles(root, "retention-2020*.log").Select(Path.GetFileName).OrderBy(n => n)));
                     }
                     var r = f.GetProperty("rotation");
-                    using (var boundary = new DiagnosticLog("boundary", root, maxBytes: r.GetProperty("max_bytes").GetInt32() + System.Text.Encoding.UTF8.GetByteCount(DiagnosticLog.FormatRecord("info", "OpenAxis SDK " + SdkVersion.Value + " (C#); client=boundary; client_version=unknown")))) {
+                    using (var boundary = new DiagnosticLog("boundary", root, maxBytes: r.GetProperty("max_bytes").GetInt32() + System.Text.Encoding.UTF8.GetByteCount(DiagnosticLog.FormatRecord("info", "OpenAxis SDK " + SdkVersion.Value + " (C#); client=boundary")))) {
                         var headerBytes = new FileInfo(boundary.FilePath!).Length;
                         for (var i = 0; i < r.GetProperty("writes_before_rotation").GetInt32(); i++) boundary.Write("info", r.GetProperty("message").GetString()!);
                         Check(new FileInfo(boundary.FilePath!).Length == r.GetProperty("max_bytes").GetInt32() + headerBytes);
@@ -108,8 +135,17 @@ namespace OpenAxis.ConformanceTests
                 {
                     Check(failed.Error != null);
                     var seen = false;
+                    failed.Message += (_, __) => throw new InvalidOperationException("log callback bug");
                     failed.Message += (_, __) => seen = true;
-                    failed.Write("info", "still mirrored");
+                    var stderr = Console.Error;
+                    using var diagnostic = new StringWriter();
+                    try
+                    {
+                        Console.SetError(diagnostic);
+                        failed.Write("info", "still mirrored");
+                    }
+                    finally { Console.SetError(stderr); }
+                    Check(diagnostic.ToString().Contains("log callback bug"));
                     Check(seen);
                 }
             }

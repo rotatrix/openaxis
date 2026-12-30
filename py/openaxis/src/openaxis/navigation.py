@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Awaitable, Callable
 
-from .types import Request, _integer
+from .types import Request, _integer, _viewport_bounds_value
 
 __all__ = [
     "UNAVAILABLE",
@@ -29,6 +29,8 @@ FailCallback = Callable[[str, str | None], None]
 
 def _wire_fact_value(name: str, value: object) -> object:
     """Remove local pick marker metadata before availability checks and encoding."""
+    if name == "viewport.bounds" and value is not None and value is not UNAVAILABLE:
+        return _viewport_bounds_value(value)
     if name in {"pick.cursor", "pick.viewport_center", "pick.cursor.selection", "pick.viewport_center.selection"} and isinstance(value, dict):
         return {k: v for k, v in value.items() if k != "markerPosition"} if value.get("point") is not None else UNAVAILABLE
     return value

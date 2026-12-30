@@ -84,7 +84,8 @@ Do not store line numbers in these links. Missing symbols fail the build.
 Run `node scripts/source-viewer.test.mjs` from the OpenAxis root to check symbol
 stability when source lines move.
 
-C++ guide excerpts come from `../examples/cpp_demo_3d_app/main.cpp`. The source
+C++ guide excerpts come from the native demo in `../examples/cpp_demo_3d_app/`,
+including its adapters in `integration.hpp`. The source
 viewer currently provides file-level links for `.cpp`/`.hpp`, with C++ syntax
 highlighting; method-symbol indexing is not implemented. Build and test the
 reference app with the commands in its README before changing excerpts.

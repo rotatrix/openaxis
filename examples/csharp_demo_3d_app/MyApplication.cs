@@ -20,7 +20,10 @@ public sealed partial class MyApplication
     (MouseButton Button, Point Pixel, Edit Operation)? editClick;
     (int Index, double Time, Point Pixel)? lastClick;
     ObjectPoseValue editStart;
-    public sealed record Edit(int Index);
+    public sealed class Edit(int index)
+    {
+        public int Index { get; } = index;
+    }
     public Edit? Operation { get; private set; }
     public int Selected { get; private set; } = -1;
     public bool Alive { get; set; } = true;
@@ -28,8 +31,19 @@ public sealed partial class MyApplication
     public bool FreeCamera { get; private set; }
     public Action NavigationChanged = () => { };
     public Action CameraChanged = () => { }, ObjectChanged = () => { }, ContextChanged = () => { }, FocusChanged = () => { }, ToggleDiagnostics = () => { };
-    public Vec3? Pivot { get; private set; }
-    public Vec3? ObjectPivot { get; private set; }
+    public Action ViewportChanged = () => { };
+    readonly Dictionary<(object Context,NavigationTarget Target),IReadOnlyList<NavigationMarker>> markers = new();
+    public void ShowMarkers(object context, NavigationTarget target, IReadOnlyList<NavigationMarker> snapshot)
+    {
+        if (snapshot.Count == 0) markers.Remove((context,target));
+        else markers[(context,target)] = snapshot;
+    }
+    IEnumerable<NavigationMarker> VisibleMarkers(NavigationTarget target) =>
+        markers.TryGetValue((target == NavigationTarget.Camera ? this : (object?)Operation ?? this,target),out var snapshot)
+            ? snapshot : Array.Empty<NavigationMarker>();
+    public Vec3? Pivot => VisibleMarkers(NavigationTarget.Camera).FirstOrDefault(m=>m.Role == MarkerRole.Pivot)?.Point;
+    public Vec3? Anchor => VisibleMarkers(NavigationTarget.Camera).FirstOrDefault(m=>m.Role == MarkerRole.Anchor)?.Point;
+    public Vec3? ObjectPivot => VisibleMarkers(NavigationTarget.Object).FirstOrDefault(m=>m.Role == MarkerRole.Pivot)?.Point;
     public string StatusText { get; private set; } = "";
     public string MouseHelpText { get; private set; } = "";
     public string KeyboardHelpText { get; private set; } = "";
@@ -55,7 +69,9 @@ public sealed partial class MyApplication
         ResetCamera(); UpdateSelection();
     }
     public void Resize(double width, double height)
-    { ViewWidth = Math.Max(1, width); ViewHeight = Math.Max(1, height); UpdateLens(); }
+    {
+        ViewWidth = Math.Max(1, width); ViewHeight = Math.Max(1, height); UpdateLens();
+    }
     public void Close() { Alive = false; }
     ObjectPoseValue InitialObject(int index) => data.Objects[index].Pose;
     public void ResetCamera() => SetCamera(data.Camera.Pose);
@@ -308,8 +324,7 @@ public sealed partial class MyApplication
         if (Operation != null) MouseEditObject(wheel: steps);
         else { MouseZoom(steps); CameraChanged(); }
     }
-    public void ShowPivot(Vec3? point) { Pivot = point; }
-    public void ShowObjectPivot(Vec3? point) { ObjectPivot = point; }
+    public void ClearMarkers() => markers.Clear();
     public void SetStatus(string text) { connectionStatus = text; UpdateStatus(); }
     void UpdateStatus()
     {

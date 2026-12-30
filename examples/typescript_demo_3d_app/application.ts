@@ -2,10 +2,13 @@
 import * as THREE from "three";
 import {
   type CameraPoseValue,
+  type NavigationMarker,
+  type NavigationTarget,
   type ObjectPoseValue,
   type Vec3,
 } from "@openaxis/sdk";
 import { Quat } from "@openaxis/sdk/geometry";
+import { MarkerLayer } from "./marker-layer.js";
 import sceneData from "../demo_3d_scene/scene.json";
 import type {
   MyApplication as Host,
@@ -69,7 +72,7 @@ export class MyApplication implements Host {
   };
   private lastClick?: { target: object; time: number; pixel: THREE.Vector2 };
   private detach: (() => void)[] = [];
-  private readonly pivots = [this.makePivot(), this.makePivot()];
+  private readonly markerLayer = new MarkerLayer(this.scene);
   renderer?: THREE.WebGLRenderer;
 
   constructor(readonly data: SceneData = sceneData) {
@@ -214,6 +217,7 @@ export class MyApplication implements Host {
     this.height = Math.max(1, height);
     this.cursor = undefined;
     this.endDrag();
+    this.renderer?.setPixelRatio(globalThis.devicePixelRatio || 1);
     this.renderer?.setSize(width, height);
     this.updateLens();
     this.emit("invalidate");
@@ -318,11 +322,13 @@ export class MyApplication implements Host {
       const depth = this.depth(h.point);
       return depth >= this.camera.near && depth <= this.camera.far;
     });
+    const hitBounds = hit ? boxValue(new THREE.Box3().setFromObject(hit.object)) : undefined;
     return {
       hit: hit
         ? {
             point: vector(hit.point),
-            bounds: boxValue(new THREE.Box3().setFromObject(hit.object)),
+            bounds: hitBounds!,
+            bounds_path: [{ bounds: hitBounds! }],
           }
         : undefined,
       target: hit?.object,
@@ -611,33 +617,8 @@ export class MyApplication implements Host {
     this.updateLens();
     this.emit("camera");
   }
-  private makePivot() {
-    const group = new THREE.Group();
-    for (const hidden of [false, true])
-    for (const rim of [false, true]) {
-      const mesh = new THREE.Mesh(
-        rim ? new THREE.RingGeometry(0.36, 0.36 * 5.5 / 4, 64) : new THREE.CircleGeometry(0.36, 64),
-        new THREE.MeshBasicMaterial({
-          color: rim ? 0x000000 : 0x00ff00,
-          depthTest: true,
-          depthFunc: hidden ? THREE.GreaterDepth : THREE.LessEqualDepth,
-          depthWrite: false,
-          transparent: true,
-          opacity: hidden ? 0.2 : 1,
-          toneMapped: false,
-        }),
-      );
-      mesh.renderOrder = hidden ? 1001 : 1000;
-      group.add(mesh);
-    }
-    group.visible = false;
-    this.scene.add(group);
-    return group;
-  }
-  showPivot(point: Vec3 | undefined, object = false) {
-    const marker = this.pivots[object ? 1 : 0];
-    marker.visible = point !== undefined;
-    if (point) marker.position.fromArray(point);
+  showNavigationMarkers(context: object, target: NavigationTarget, markers: readonly NavigationMarker[]) {
+    this.markerLayer.replace(context, target, markers);
   }
   setStatus(text: string) {
     this.status = text;
@@ -686,19 +667,12 @@ export class MyApplication implements Host {
     this.updateStatus();
   }
   render() {
-    for (const marker of this.pivots)
-      if (marker.visible) {
-        marker.quaternion.copy(this.camera.quaternion);
-        marker.scale.setScalar(
-          this.depth(marker.position) > 0 || this.camera === this.orthographic
-            ? (8 * this.viewSpan(marker.position)) / (0.72 * this.height)
-            : 0,
-        );
-      }
+    this.markerLayer.draw(this.camera, this.height, this.renderer?.getPixelRatio() ?? 1);
     this.renderer?.render(this.scene, this.camera);
   }
   dispose() {
     this.alive = false;
+    this.markerLayer.dispose();
     this.detach.splice(0).forEach((detach) => detach());
     this.scene.traverse((object) => {
       if (

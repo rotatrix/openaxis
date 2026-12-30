@@ -32,6 +32,9 @@ class OpenAxisConnectionManager {
     OpenAxisConnectionManager &operator=(const OpenAxisConnectionManager &) = delete;
     void start();
     void stop();
+    // Transport retirement triggers normal recovery instead of throwing.
+    // Provider/metadata validation errors still propagate to explicit callers;
+    // startup handles these as failed attempts. Reconnect reads a fresh snapshot.
     void refresh_metadata();
     ConnectionStatus status() const;
     std::function<void(const ConnectionStatus &)> on_state;

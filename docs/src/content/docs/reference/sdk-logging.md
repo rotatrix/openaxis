@@ -58,12 +58,21 @@ and flushed to the runtime/OS before returning, without a durable disk sync.
 The default size limit is 5,242,880 bytes with one `.log.1` backup. Rotate before
 a write only when the existing file is nonempty and the combined byte count would
 exceed the limit. An exact fit stays in place; an oversized record remains intact.
-Every file starts with an INFO SDK version/language/client/client-version header.
+Every file starts with an INFO SDK version/language/logger identifier header.
 The header is repeated after rotation with its original session timestamp, and its
 bytes count toward the limit. A header-only file accepts one message even if their
-combined size exceeds the limit, avoiding rotation of an empty session. Host client
-version is optional and defaults to `unknown`. Native headers are written directly
+combined size exceeds the limit, avoiding rotation of an empty session. An explicit
+logger client version remains supported in the header; otherwise it is omitted.
+Native headers are written directly
 to the file; browser headers go to configured sinks once at construction.
+
+Clients automatically emit an INFO `OpenAxis client metadata:` record before each
+connection attempt, followed by a JSON representation of the same `hello` sent
+over the connection. This includes the SDK identity and any supplied integration
+and application versions. Missing versions are omitted. The record uses the
+existing SDK logging destination and is available even if connecting fails.
+It identifies each client independently when a logger is shared; it does not
+change the logger's header or require duplicate version configuration.
 
 Startup cleanup retains ten sessions of the same client, including the newly
 created session. Older sessions are ordered by filename timestamp and numeric

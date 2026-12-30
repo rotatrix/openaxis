@@ -5,6 +5,7 @@ export default defineConfig(({ command }) => ({
   resolve: { alias: [
     // Node tests use the compiled geometry module; browser builds use source.
     { find: '../../../ts/sdk/dist/geometry.js', replacement: resolve(__dirname, '../../ts/sdk/src/geometry/index.ts') },
+    { find: '../../../ts/sdk/dist/index.js', replacement: resolve(__dirname, '../../ts/sdk/src/index.ts') },
     { find: /^@openaxis\/sdk\/geometry$/, replacement: resolve(__dirname, '../../ts/sdk/src/geometry/index.ts') },
     { find: /^@openaxis\/sdk$/, replacement: resolve(__dirname, '../../ts/sdk/src/index.ts') },
   ] },

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { OpenAxisConnectionManager } from "../dist/index.js";
+import { OpenAxisClient, OpenAxisConnectionManager } from "../dist/index.js";
 
 class Client {
   url = "ws://localhost:6607";
@@ -135,4 +135,55 @@ test("invalid timing and externally connected clients are rejected", () => {
   assert.throws(() => new OpenAxisConnectionManager(client, options({ retry: { jitter: NaN } })));
   client.set("connected");
   assert.throws(() => new OpenAxisConnectionManager(client, options()).start());
+});
+
+// Obtain the private transport failure through the real client, without making
+// an internal classification type part of the package's public API.
+function retiredError() {
+  try { new OpenAxisClient({ clientName: "retirement-test" }).captureNavigationSender() }
+  catch (error) { return error }
+  assert.fail("disconnected sender was accepted");
+}
+
+test("refresh retirement recovers; provider errors remain visible", async () => {
+  const client = new Client();
+  let failure;
+  const lifecycle = new OpenAxisConnectionManager(client, options({ metadata: () => {
+    if (failure) throw failure;
+    return {};
+  }}));
+  const run = lifecycle.start();
+  await until(() => lifecycle.state === "ready");
+  const original = client.captureNavigationSender;
+  client.captureNavigationSender = () => () => { throw retiredError() };
+  await lifecycle.refreshMetadata();
+  client.captureNavigationSender = original;
+  await until(() => client.attempts === 2 && lifecycle.state === "ready");
+  failure = new TypeError("provider bug");
+  await assert.rejects(lifecycle.refreshMetadata(), error => error === failure);
+  assert.equal(client.attempts, 2);
+  await lifecycle.stop(); await run;
+});
+
+test("delayed retired refresh cannot disconnect replacement", async () => {
+  const client = new Client();
+  const original = client.captureNavigationSender;
+  client.captureNavigationSender = function () {
+    const generation = this.attempts;
+    const send = original.call(this);
+    return message => { if (generation !== this.attempts) throw retiredError(); send(message) };
+  };
+  const lifecycle = new OpenAxisConnectionManager(client, options());
+  const run = lifecycle.start();
+  await until(() => lifecycle.state === "ready");
+  let release;
+  lifecycle.announcements = new Promise(resolve => { release = resolve });
+  const refresh = lifecycle.refreshMetadata();
+  await client.disconnect();
+  await until(() => client.attempts === 2);
+  release(); await refresh;
+  await until(() => lifecycle.state === "ready");
+  assert.equal(client.attempts, 2);
+  assert.deepEqual(client.messages.map(m => m[0]), [1, 1, 2, 2]);
+  await lifecycle.stop(); await run;
 });

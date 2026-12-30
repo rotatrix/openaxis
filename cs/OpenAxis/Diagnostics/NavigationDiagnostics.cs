@@ -33,17 +33,52 @@ namespace OpenAxis.Diagnostics
         public DiagnosticMarker(string name, double x, double y, string tone)
         { Name = name; X = x; Y = y; Tone = tone; }
     }
+    public sealed class DiagnosticBox
+    {
+        public Vec3 Minimum { get; }
+        public Vec3 Maximum { get; }
+        public string Label { get; }
+        public string Tone { get; }
+        internal DiagnosticBox(Vec3 min, Vec3 max, string label, string tone)
+        { Minimum = min; Maximum = max; Label = label; Tone = tone; }
+        internal IEnumerable<Vec3> Corners() => Enumerable.Range(0,8).Select(i => new Vec3(
+            (i&4)==0 ? Minimum.X : Maximum.X, (i&2)==0 ? Minimum.Y : Maximum.Y, (i&1)==0 ? Minimum.Z : Maximum.Z));
+    }
+
     public sealed class DiagnosticPresentation
     {
         public object? Context { get; }
         public IReadOnlyList<DiagnosticRow> Lines { get; }
         public IReadOnlyList<DiagnosticSegment> Segments { get; }
         public IReadOnlyList<DiagnosticMarker> Markers { get; }
+        public IReadOnlyList<DiagnosticBox> Boxes { get; }
+        public IEnumerable<(DiagnosticBox Box,double X,double Y)> BoxLabelPositions(
+            Func<Vec3,(double X,double Y)?> project, double width, double height)
+        {
+            var placed = new List<(double X,double Y,double Width)>();
+            bool Visible((double X,double Y)? p) => p.HasValue && p.Value.X >= 0 && p.Value.Y >= 0 &&
+                p.Value.X < width && p.Value.Y < height;
+            foreach (var box in Boxes)
+            {
+                var p = box.Corners().Select(project).Where(Visible).OrderByDescending(v=>v!.Value.Y)
+                    .ThenByDescending(v=>v!.Value.X).FirstOrDefault() ?? project((box.Minimum+box.Maximum)*.5);
+                if (!Visible(p)) continue;
+                double w = 8*box.Label.Length, x = Math.Max(4,Math.Min(p!.Value.X+6,width-w-4));
+                double y = Math.Max(16,Math.Min(p.Value.Y+14,height-4));
+                while (y >= 31 && placed.Any(v => x < v.X+v.Width && v.X < x+w && Math.Abs(y-v.Y) < 15)) y -= 15;
+                placed.Add((x,y,w));
+                yield return (box,x,y);
+            }
+        }
         public long Revision { get; }
         public double? ExpiresAt { get; }
         public DiagnosticPresentation(object? context, IEnumerable<DiagnosticRow> lines,
             IEnumerable<DiagnosticSegment> segments, IEnumerable<DiagnosticMarker> markers, long revision, double? expiresAt = null)
-        { Context = context; Lines = lines.ToArray(); Segments = segments.ToArray(); Markers = markers.ToArray(); Revision = revision; ExpiresAt = expiresAt; }
+            : this(context,lines,segments,markers,revision,expiresAt,Array.Empty<DiagnosticBox>()) { }
+        internal DiagnosticPresentation(object? context, IEnumerable<DiagnosticRow> lines,
+            IEnumerable<DiagnosticSegment> segments, IEnumerable<DiagnosticMarker> markers, long revision,
+            double? expiresAt, IReadOnlyList<DiagnosticBox> boxes)
+        { Boxes = boxes; Context = context; Lines = lines.ToArray(); Segments = segments.ToArray(); Markers = markers.ToArray(); Revision = revision; ExpiresAt = expiresAt; }
     }
 
     /// <summary>Passive, bounded evidence and presentation; no graphics or native queries.</summary>
@@ -91,8 +126,16 @@ namespace OpenAxis.Diagnostics
             _objectCompare = objectComparison == null ? PoseDifference.Compare :
                 (a,b) => objectComparison(ObjectPoseValue.FromState(a),ObjectPoseValue.FromState(b));
         }
-        private void Touch() { Revision++; try { Changed?.Invoke(); } catch { } }
-        private void Log(string level, string text, bool retain = true) { if (Enabled && retain) { _history.Enqueue(text); while (_history.Count>_historyLimit) _history.Dequeue(); } if (level == "debug" && !DebugLogging) return; try { _log?.Invoke(level,text); } catch { } }
+        private void Touch()
+        {
+            Revision++;
+            var observers = Changed;
+            if (observers == null) return;
+            foreach (Action callback in observers.GetInvocationList())
+                try { callback(); }
+                catch (Exception ex) { DiagnosticLog.Emit("error", $"Navigation diagnostic redraw callback failed: {ex}"); }
+        }
+        private void Log(string level, string text, bool retain = true) { if (Enabled && retain) { _history.Enqueue(text); while (_history.Count>_historyLimit) _history.Dequeue(); } if (level == "debug" && !DebugLogging) return; try { _log?.Invoke(level,text); } catch (Exception ex) { DiagnosticLog.Emit("error", $"Navigation diagnostic log callback failed: {ex}"); } }
         public void SetEnabled(bool value) { if (Enabled == value) return; Enabled = value; Clear(); }
         public void Clear() { Reset(); Touch(); }
         private void Reset()
@@ -209,6 +252,8 @@ namespace OpenAxis.Diagnostics
         {
             var lines = new List<DiagnosticRow>(); var segments = new List<DiagnosticSegment>();
             if (!Enabled) return new DiagnosticPresentation(null,lines,segments,Array.Empty<DiagnosticMarker>(),Revision);
+            var boxes = HierarchyBoxes();
+            foreach (var box in boxes) AddBoxEdges(segments,box.Minimum,box.Maximum,box.Tone);
             if (_query != null)
             {
                 lines.Add(new DiagnosticRow($"Navigation diagnostics | gesture {_query.GestureId} | query {_query.RequestId} | {_duration:0.0} ms"));
@@ -224,7 +269,7 @@ namespace OpenAxis.Diagnostics
                     var text = DiagnosticFormatter.FormatEvent("navigation.fact",new Dictionary<string,object?>
                     { ["fact"] = name, ["value"] = fact.Value, ["result"] = _errors.ContainsKey(name) ? "error" : fact.Value == null ? "missing" : "ok", ["error"] = _errors.TryGetValue(name,out var error) ? error : null, ["duration_ms"] = fact.Duration });
                     lines.Add(new DiagnosticRow(text+(name == _selected ? " < returned candidate" : ""),_errors.ContainsKey(name) || fact.Value == null ? "missing" : Tone(name)));
-                    AddVisuals(segments,name,fact.Value,scale);
+                    AddVisuals(segments,name,fact.Value,scale,boxes.Count == 0);
                 }
             }
             if (_status != null) lines.Add(new DiagnosticRow(_status));
@@ -236,7 +281,7 @@ namespace OpenAxis.Diagnostics
                 .Select(group => new DiagnosticMarker(string.Join("\n",group.Select(m => m.Name)),
                     group.Key.X,group.Key.Y,group.Key.Tone));
             var expiresAt = _corrections.Values.Where(c => c.Until.HasValue && _clock() < c.Until.Value).Select(c => c.Until).DefaultIfEmpty(null).Min();
-            return new DiagnosticPresentation(_context,lines,segments,markers,Revision,expiresAt);
+            return new DiagnosticPresentation(_context,lines,segments,markers,Revision,expiresAt,boxes);
         }
         private double DrawingScale()
         {
@@ -250,7 +295,7 @@ namespace OpenAxis.Diagnostics
         {
             if (value is IDictionary<string,object> dict) return dict.ToDictionary(x=>x.Key,x=>Detach(x.Value)!);
             if (value is double[] doubles) return doubles.ToArray();
-            if (value is object[] objects) return objects.Select(Detach).ToArray();
+            if (value is System.Collections.IList list && !(value is byte[])) return list.Cast<object?>().Select(Detach).ToArray();
             return value is string || value is ValueType ? value : null;
         }
         private static bool Point(object? value, out Vec3 point)
@@ -259,12 +304,61 @@ namespace OpenAxis.Diagnostics
             try
             {
                 if (value is System.Collections.IList list && list.Count == 3)
-                { point = new Vec3(Convert.ToDouble(list[0]),Convert.ToDouble(list[1]),Convert.ToDouble(list[2])); return new[]{point.X,point.Y,point.Z}.All(x=>!double.IsNaN(x)&&!double.IsInfinity(x)); }
+                { point = new Vec3(MsgUtil.Finite(list[0]!,"x"),MsgUtil.Finite(list[1]!,"y"),MsgUtil.Finite(list[2]!,"z")); return new[]{point.X,point.Y,point.Z}.All(x=>!double.IsNaN(x)&&!double.IsInfinity(x)); }
             }
             catch { }
             return false;
         }
-        private static void AddVisuals(List<DiagnosticSegment> output, string name, object? value, double scale)
+        private static (Vec3 Min,Vec3 Max)? Bounds(object? value)
+        {
+            if (value is IDictionary<string,object> fields && fields.TryGetValue("min",out var low) &&
+                fields.TryGetValue("max",out var high) && Point(low,out var a) && Point(high,out var b) &&
+                a.X <= b.X && a.Y <= b.Y && a.Z <= b.Z) return (a,b);
+            return null;
+        }
+        private IReadOnlyList<DiagnosticBox> HierarchyBoxes()
+        {
+            var paths = new Dictionary<string,List<(int Index, (Vec3 Min,Vec3 Max) Box)>>();
+            foreach (var fact in _facts)
+            {
+                if (!fact.Key.StartsWith("pick.",StringComparison.Ordinal) ||
+                    !(fact.Value.Value is IDictionary<string,object> pick) || !pick.TryGetValue("bounds_path",out var path) ||
+                    !(path is System.Collections.IList list)) continue;
+                for (var i = 0; i < list.Count; i++)
+                {
+                    if (!(list[i] is IDictionary<string,object> entry) || !entry.TryGetValue("bounds",out var raw) ||
+                        !(Bounds(raw) is { } box)) continue;
+                    if (!paths.TryGetValue(fact.Key,out var entries)) paths[fact.Key] = entries = new();
+                    entries.Add((i,box));
+                }
+            }
+            if (paths.Count == 0) return Array.Empty<DiagnosticBox>();
+            var first = paths.Values.First();
+            bool qualify = paths.Values.Any(p=>!first.SequenceEqual(p));
+            var groups = new Dictionary<(Vec3 Min,Vec3 Max),(List<string> Labels,string Tone)>();
+            void Add((Vec3,Vec3) box,string label,string tone,bool named = false)
+            {
+                if (!groups.TryGetValue(box,out var group)) group = (new List<string>(),tone);
+                if (!group.Labels.Contains(label)) group.Labels.Add(label);
+                groups[box] = (group.Labels,named ? tone : group.Tone);
+            }
+            foreach (var p in paths)
+                foreach (var entry in p.Value)
+                    Add(entry.Box,qualify ? $"{p.Key}[{entry.Index}]" : entry.Index.ToString(),Tone(p.Key));
+            foreach (var f in _facts)
+                if (f.Value.Value is IDictionary<string,object> m && m.TryGetValue("bounds",out var raw) && Bounds(raw) is { } b)
+                    Add(b,qualify ? f.Key+" bounds" : f.Key.StartsWith("pick.") ? "pick bounds" : f.Key,Tone(f.Key));
+            foreach (var f in _facts)
+                if (Bounds(f.Value.Value) is { } b)
+                    Add(b,f.Key.EndsWith(".bounds") ? f.Key.Substring(0,f.Key.Length-7) : f.Key,Tone(f.Key),true);
+            return groups.Select(g=>new DiagnosticBox(g.Key.Min,g.Key.Max,string.Join(" · ",g.Value.Labels),g.Value.Tone)).ToArray();
+        }
+        private static void AddBoxEdges(List<DiagnosticSegment> output,Vec3 a,Vec3 b,string tone)
+        {
+            var corners = Enumerable.Range(0,8).Select(i=>new Vec3((i&4)==0?a.X:b.X,(i&2)==0?a.Y:b.Y,(i&1)==0?a.Z:b.Z)).ToArray();
+            for(var i=0;i<8;i++) foreach(var bit in new[]{1,2,4}) if((i&bit)==0) output.Add(new DiagnosticSegment(corners[i],corners[i|bit],tone,1,.35));
+        }
+        private static void AddVisuals(List<DiagnosticSegment> output, string name, object? value, double scale, bool drawBounds)
         {
             var tone = Tone(name);
             if (value is IDictionary<string,object> dict)
@@ -298,13 +392,9 @@ namespace OpenAxis.Diagnostics
                         output.Add(new DiagnosticSegment(origin,origin+normal*scale,"target",2));
                     }
                 }
-                if (dict.TryGetValue("point",out var hit)) AddVisuals(output,name,hit,scale);
-                if (dict.TryGetValue("bounds",out var bounds)) AddVisuals(output,name,bounds,scale);
-                if (dict.TryGetValue("min",out var low) && dict.TryGetValue("max",out var high) && Point(low,out var a) && Point(high,out var b) && a.X<=b.X && a.Y<=b.Y && a.Z<=b.Z)
-                {
-                    var corners = Enumerable.Range(0,8).Select(i=>new Vec3((i&4)==0?a.X:b.X,(i&2)==0?a.Y:b.Y,(i&1)==0?a.Z:b.Z)).ToArray();
-                    for(var i=0;i<8;i++) foreach(var bit in new[]{1,2,4}) if((i&bit)==0) output.Add(new DiagnosticSegment(corners[i],corners[i|bit],tone,1,.35));
-                }
+                if (dict.TryGetValue("point",out var hit)) AddVisuals(output,name,hit,scale,drawBounds);
+                if (drawBounds && dict.TryGetValue("bounds",out var bounds)) AddVisuals(output,name,bounds,scale,true);
+                if (drawBounds && Bounds(dict) is { } box) AddBoxEdges(output,box.Min,box.Max,tone);
             }
             else if (Point(value,out var point) && (name.StartsWith("pick.") || name == "camera.view_target" || name == "scene.cursor"))
                 foreach(var offset in new[]{new Vec3(scale*.08,0,0),new Vec3(0,scale*.08,0),new Vec3(0,0,scale*.08)}) output.Add(new DiagnosticSegment(point-offset,point+offset,tone,1,.35));

@@ -154,6 +154,7 @@ struct Host : TestHost {
     NavigationDiagnostics *collector;
     std::string context_key() const override { return "view"; }
     Value fact(const std::string &name) override {
+        if (name == "viewport.bounds") return nullptr;
         ++picks;
         collector->pick(name, PickEvidence{std::array<double, 2>{20, 30}, {}});
         return {{"point", {0, 0, 0}}};
@@ -228,6 +229,30 @@ void session_evidence() {
     check(d.presentation().segments.empty() && d.presentation().markers.empty(),
           "disconnect stale graphics");
 }
+void hierarchy_fixture() {
+    auto fixture_data = fixture("diagnostic-presentation")["hierarchy"];
+    auto present = [&](const Value &facts) {
+        DiagnosticOptions options; options.enabled = true;
+        NavigationDiagnostics collector(options);
+        collector.observe("query_started", {{"request_id", 1}});
+        for (auto it = facts.begin(); it != facts.end(); ++it)
+            collector.observe("fact", {{"request_id", 1}, {"name", it.key()}, {"value", it.value()}});
+        return collector.presentation();
+    };
+    Value facts = fixture_data["facts"];
+    auto frame = present(facts);
+    Value boxes = Value::array();
+    for (const auto &box : frame.boxes)
+        boxes.push_back({{"minimum",vector_value(box.minimum)}, {"maximum",vector_value(box.maximum)},
+                         {"label",box.label}, {"tone",box.tone}});
+    check(boxes == Value(fixture_data["boxes"]), "shared hierarchy boxes and labels");
+    check(frame.segments.size() == fixture_data["segment_count"], "duplicate hierarchy wires");
+    facts["pick.viewport_center"] = facts["pick.cursor"];
+    facts["pick.cursor"]["bounds_path"][0] = nullptr;
+    frame = present(facts);
+    check(frame.boxes.front().label.find("pick.cursor[1]") == 0, "malformed path entry renumbered");
+    check(frame.boxes.front().label.find("pick.viewport_center[1]") != std::string::npos, "shared bounds lost second path");
+}
 void pick_marker_result() {
     const std::vector<std::string> names = {"pick.cursor.selection", "pick.cursor", "pick.viewport_center", "pick.viewport_center.selection"};
     DiagnosticOptions options; options.enabled = true;
@@ -269,6 +294,7 @@ int main() try {
     }
     pick_marker_result();
     presentation_fixture();
+    hierarchy_fixture();
     lifecycle_fixture();
     collector_behavior();
     session_evidence();

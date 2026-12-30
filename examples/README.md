@@ -22,3 +22,19 @@ Rotatrix host software download: open the **Integrations** tab and click
 **"Reveal"** on an integration to view its source code. They are complete,
 real-world OpenAxis client implementations (viewport navigation, profile
 tags, 3D services) and make good references for building your own.
+
+<a id="openaxis-11-draft"></a>
+
+<a id="openaxis-11"></a>
+
+## OpenAxis SDK 1.1.0
+
+The four full 3D demos show a green pivot and a separate cyan anchor by default.
+Picks include the hit object's bounds followed by the model's bounds;
+ground hits include ground bounds alone. Native demos use the
+[viewport helpers](https://openaxis.rotatrix.com/reference/navigation-hosts/#capture-the-drawing-area)
+to capture the drawing area and notify the session when it changes.
+Browser demos leave on-screen placement
+unavailable. Sketchfab displays both references but cannot supply pick ancestry.
+See [demo coverage](https://openaxis.rotatrix.com/reference/language-support/#demo-coverage)
+for platform details and the scope of the smaller examples.

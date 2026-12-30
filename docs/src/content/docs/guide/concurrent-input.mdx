@@ -108,7 +108,7 @@ shows how it captures the application and reads its camera.
 `MyCamera` is the application's camera value type from `application.py`.
 `self.read(context)` uses the adapter's existing read method to return an SDK pose:
 
-<Code lang="python" code={integrationSource.slice(integrationSource.indexOf('    def apply_camera('), integrationSource.indexOf('    def show_pivot(')).replace(/^ {4}/gm, '').trim()} />
+<Code lang="python" code={integrationSource.slice(integrationSource.indexOf('    def apply_camera('), integrationSource.indexOf('    def show_navigation_markers(')).replace(/^ {4}/gm, '').trim()} />
 
 <SourceLink file="python_demo_3d_app/integration.py" symbol="MyNavigationAdapter.apply_camera" />
 
@@ -118,7 +118,7 @@ shows how it captures the application and reads its camera.
 The adapter retains `app` from its constructor. `desired` is a `CameraPoseValue`;
 `SetCamera` and `Camera` are native application API members:
 
-<Code lang="csharp" code={csharpSource.slice(csharpSource.indexOf("    public NavigationWriteResult ApplyCamera("), csharpSource.indexOf("    public void ShowPivot(")).replace(/^ {4}/gm, '').trim()} />
+<Code lang="csharp" code={csharpSource.slice(csharpSource.indexOf("    public override NavigationWriteResult ApplyCamera("), csharpSource.indexOf("    public void ShowNavigationMarkers(")).replace(/^ {4}/gm, '').trim()} />
 
 <SourceLink file="csharp_demo_3d_app/MyOpenAxisIntegration.cs" symbol="MyNavigationAdapter.ApplyCamera" />
 
@@ -127,7 +127,7 @@ The adapter retains `app` from its constructor. `desired` is a `CameraPoseValue`
 
 The adapter receives `CameraPoseMessage` and returns `{ success, realizedPose }`. `writeCamera` applies native constraints; `readCamera` reads their actual result.
 
-<Code lang="typescript" code={typescriptSource.slice(typescriptSource.indexOf('  applyPose(context:'), typescriptSource.indexOf('  showPivot(context:')).replace(/^ {2}/gm, '').trim()} />
+<Code lang="typescript" code={typescriptSource.slice(typescriptSource.indexOf('  applyPose(context:'), typescriptSource.indexOf('  showNavigationMarkers(context: MyApplication')).replace(/^ {2}/gm, '').trim()} />
 
 <SourceLink file="typescript_demo_3d_app/integration.ts" symbol="MyNavigationAdapter.applyPose" />
 
@@ -136,7 +136,7 @@ The adapter receives `CameraPoseMessage` and returns `{ success, realizedPose }`
 
 `MyNavigationAdapter::apply_pose` returns `WriteResult` with success and the realized pose. `read_camera(context)` supplies ongoing observation through the session options. Return the host's actual constrained pose; unavailable readback remains unknown and does not cancel the gesture.
 
-<Code lang="cpp" code={cppSource.slice(cppSource.indexOf('    std::optional<Pose> read_camera('), cppSource.indexOf('    void show_pivot(')).replace(/^ {4}/gm, '').trim()} />
+<Code lang="cpp" code={cppSource.slice(cppSource.indexOf('    std::optional<Pose> read_camera('), cppSource.indexOf('    void show_navigation_markers(')).replace(/^ {4}/gm, '').trim()} />
 
 [C++ reference integration](/source/cpp_demo_3d_app/integration.hpp/).
 
@@ -152,6 +152,50 @@ The adapter receives `CameraPoseMessage` and returns `{ success, realizedPose }`
 Unknown readback is retried on later observation while navigation continues
 optimistically. The examples normally return immediate readback; SDK tests cover
 unknown-readback recovery and failures.
+
+## Preserving native orbit behavior
+
+Some applications store an orbit target separately from the camera pose. Native
+mouse rotation and preset views use that target, so applying a Rotatrix pose can
+produce the correct image while leaving subsequent native navigation centered on
+an unsuitable point. The Rotatrix pivot is the world-space point chosen for its
+navigation gesture; the native orbit target is application state used by its own
+controls.
+
+If the application exposes an orbit target, consider updating it from the pivot
+supplied to the camera-write callback. Preserve the requested camera position,
+orientation and projection when doing so. An application that supports an
+independent orbit point may use the pivot directly. A camera whose target must
+lie on its viewing axis needs a different conversion: aiming directly at an
+off-center pivot would turn the camera.
+
+For that on-axis representation, a useful target is the point on the viewing
+axis at the supplied pivot's forward depth. With eye position `E`, unit forward
+direction `F` and pivot `P`, the illustrative calculation is:
+
+```text
+depth = dot(P - E, F)
+target = E + depth * F
+```
+
+Use this recommendation only when that depth is usable by the native camera.
+For an absent pivot or an unusable depth, retain a valid native orbit distance
+or another host-appropriate fallback without changing the requested view. Account
+for any coupling between target distance and projection scale. Derive the target
+from the supplied pivot rather than repeatedly projecting the previous native
+target, which can accumulate drift. The displayed Rotatrix pivot remains the
+original point, even when the native target differs.
+
+Applications that do not expose native orbit state need no additional target API
+or emulated mouse controls. Apply the pose through their supported camera API and
+test the resulting native behavior; record any limitation the integration cannot
+control. Native target handling belongs to the integration, not the SDK contract.
+
+To verify the handoff, navigate repeatedly around an off-center point and zoom
+close to it, then release Rotatrix and use native mouse orbit and preset views.
+Check both perspective and orthographic projections where supported. The camera
+write should preserve the requested view, and subsequent native controls should
+use the intended orbit centre without accumulated drift.
 
 ## Comparison precision
 

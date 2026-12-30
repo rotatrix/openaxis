@@ -91,17 +91,24 @@ class PackageTests(unittest.TestCase):
         self.assertIn("npm dist-tag: `latest`", release.release_summary(self.manifest, "typescript"))
 
     def test_oidc_job_verifies_clean_commit_and_checked_archive(self):
+        self.check_oidc_archive("python", "py")
+
+    def test_oidc_job_verifies_integration_kit_archive(self):
+        self.check_oidc_archive("rotatrix-integration", "rotatrix-integration")
+
+    def check_oidc_archive(self, package, prefix):
         artifacts = self.root / "artifacts"
-        (artifacts / "python").mkdir(parents=True)
-        wheel = artifacts / "python/openaxis-1.0.0rc1.whl"
-        source = artifacts / "python/openaxis-1.0.0rc1.tar.gz"
+        (artifacts / package).mkdir(parents=True)
+        wheel = artifacts / package / "probe-1.0.0rc1.whl"
+        source = artifacts / package / "probe-1.0.0rc1.tar.gz"
         wheel.write_bytes(b"wheel")
         source.write_bytes(b"source")
-        self.manifest["packages"]["python"]["files"] = {
+        self.manifest["packages"] = {package: self.manifest["packages"]["python"]}
+        self.manifest["packages"][package]["files"] = {
             p.relative_to(artifacts).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in (wheel, source)}
         output = self.root / "output"
-        env = {"GITHUB_SHA": "a" * 40, "GITHUB_REF": "refs/tags/py/v1.0.0rc1", "PACKAGE": "python", "VERSION": "1.0.0rc1", "GITHUB_OUTPUT": str(output)}
+        env = {"GITHUB_SHA": "a" * 40, "GITHUB_REF": f"refs/tags/{prefix}/v1.0.0rc1", "PACKAGE": package, "VERSION": "1.0.0rc1", "GITHUB_OUTPUT": str(output)}
         import os
         previous = Path.cwd()
         try:
@@ -109,7 +116,7 @@ class PackageTests(unittest.TestCase):
             with patch.dict(os.environ, env):
                 release.save(artifacts, self.manifest)
                 exec(self.workflow_verifier(), {})
-                with patch.dict(os.environ, {"GITHUB_REF": "refs/tags/py/v9.9.9"}):
+                with patch.dict(os.environ, {"GITHUB_REF": f"refs/tags/{prefix}/v9.9.9"}):
                     with self.assertRaisesRegex(AssertionError, "Wrong release tag"):
                         exec(self.workflow_verifier(), {})
                 self.manifest["dirty"] = True
@@ -139,7 +146,7 @@ class PackageTests(unittest.TestCase):
         self.assertIn("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')", publish)
         self.assertIn("needs.select.outputs.release == 'true'", publish)
         self.assertNotIn("inputs.publish", workflow)
-        self.assertIn("tags: ['py/v*', 'ts/v*', 'cs/v*', 'cpp/v*']", build)
+        self.assertIn("tags: ['py/v*', 'ts/v*', 'cs/v*', 'cpp/v*', 'rotatrix-integration/v*']", build)
         self.assertIn("validate-tag --package", build)
         self.assertIn("name: Publish ${{ needs.build.outputs.package-name }} ${{ needs.build.outputs.version }}", publish)
         self.assertIn("--ignore-scripts", publish)

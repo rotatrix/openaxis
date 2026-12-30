@@ -66,6 +66,33 @@ struct Host : TestHost {
 };
 int main() try {
     {
+        struct Rejecting : Fake {
+            bool reject = true;
+            void post(Callback f) override {
+                if (reject) throw std::runtime_error("host enqueue failed");
+                Fake::post(std::move(f));
+            }
+            void post_at(double t, Callback f) override {
+                if (reject) throw std::runtime_error("host timer failed");
+                Fake::post_at(t, std::move(f));
+            }
+        } loop;
+        int runs = 0;
+        detail::ScheduledWork work(&loop, [&] { ++runs; });
+        bool threw = false;
+        try { work.request(); } catch (const std::runtime_error &) { threw = true; }
+        check(threw, "host enqueue error was hidden");
+        loop.reject = false;
+        work.request(); loop.drain();
+        check(runs == 1, "failed enqueue left coalescing stuck");
+        loop.reject = true; threw = false;
+        try { work.at(10); } catch (const std::runtime_error &) { threw = true; }
+        check(threw, "host timer error was hidden");
+        loop.reject = false;
+        work.at(10); loop.now = 10; loop.drain();
+        check(runs == 2, "failed timer left deadline stuck");
+    }
+    {
         Fake loop;
         int runs = 0;
         detail::ScheduledWork work(&loop, [&] { ++runs; });
@@ -94,6 +121,14 @@ int main() try {
         loop.now = 12;
         loop.drain();
         check(runs == 2, "reset did not retire queued work");
+        work.at(13);
+        loop.now = 100; // Host modal loop delayed delivery beyond the deadline.
+        loop.drain();
+        check(runs == 3, "late deadline was dropped or replayed for missed intervals");
+        work.at(101);
+        loop.now = 101;
+        loop.drain();
+        check(runs == 4, "scheduler failed to resume deadlines after a long pause");
     }
     {
         Fake loop;

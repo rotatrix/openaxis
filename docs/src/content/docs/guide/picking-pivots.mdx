@@ -1,6 +1,6 @@
 ---
 title: Picking and pivots
-description: Follow scene queries and pivot display in the demo 3D applications.
+description: Provide scene picks and bounds so Rotatrix can choose a pivot.
 ---
 
 import { Tabs, TabItem, Code } from '@astrojs/starlight/components';
@@ -16,15 +16,15 @@ A pivot is the point around which navigation rotates. Rotatrix chooses it using
 scene information supplied by the application: a pick locates geometry under a
 screen position, and bounds describe the extent of a model or selection.
 
-The [demos](/getting-started/quickstart/) answer those geometry queries and
-display the pivot returned by Rotatrix. The integration supplies facts;
-Rotatrix's navigation policy decides which fact to use.
+The [demos](/getting-started/quickstart/) answer these geometry queries.
+Rotatrix uses the application's scene facts to choose the pivot. To draw the
+result, follow [Display navigation markers](/guide/navigation-markers/).
 
 ## Try it
 
 Run the demo, press **D**, then navigate over a cube and empty space. Click to
 select a cube and repeat. Compare reported hits and bounds with the scene. A green
-marker shows the server-supplied pivot using the [shared disc appearance](/recommendations/pivot-appearance/#pivot-marker-appearance).
+marker shows the server-supplied pivot using the [shared disc appearance](/guide/navigation-markers/#pivot-marker-appearance).
 
 ![C++ demo diagnostics showing a 2D crosshair at the picked screen position, a 3D crosshair at the surface hit on a green cube, and the matching yellow pick.cursor result row.](/screenshots/cpp-pick-diagnostics.png)
 
@@ -64,7 +64,7 @@ cursor. The resolver uses that saved state to answer each request.
 `bounds_value()` converts application bounds to minimum and maximum world-space
 points. `UNAVAILABLE` indicates that a requested fact cannot be supplied:
 
-<Code lang="python" code={integrationSource.slice(integrationSource.indexOf("        if name in ('model.bounds', 'selection.bounds'):"), integrationSource.indexOf('class MyObjectAdapter:')).replace(/^ {8}/gm, '').trim()} />
+<Code lang="python" code={integrationSource.slice(integrationSource.indexOf("        if name == 'model.bounds':"), integrationSource.indexOf('class MyObjectAdapter:')).replace(/^ {8}/gm, '').trim()} />
 
 <SourceLink file="python_demo_3d_app/integration.py" symbol="MyQueryCapture.resolve" />
 
@@ -121,10 +121,13 @@ MyApplication.pick() in [application.py](/examples/python_demo_3d_app/applicatio
 </TabItem>
 <TabItem label="C#">
 
-The application API returns world-space hit points and transformed bounds.
-Selection-only picking filters out unselected objects. Tested misses return only
-`markerPosition`; skipped tests return `NavigationQuery.Unavailable`. The pivot marker is excluded from both picking
-and bounds. Picking uses the same screen coordinates as raylib input and rendering.
+The C# demo ray-tests the transformed triangles of each eligible object.
+A hit returns a world point, the object's world-space bounds, and a
+`bounds_path` containing the picked object's box. A ground hit reports the
+ground box. Selection-only picking restricts the test to the selected object.
+A tested miss returns only `markerPosition` in raylib input coordinates.
+A skipped test returns `NavigationQuery.Unavailable`. Marker graphics stay
+outside the scene's picks and bounds.
 
 </TabItem>
 <TabItem label="TypeScript">
@@ -153,65 +156,37 @@ Keep each result tied to its query snapshot. Do not recompute the selected fact
 during a gesture unless the server queries it again. Returned optional bounds
 describe the hit object or body, not an unrelated object or the entire selection.
 
-## Pivot display
+### Enclosing geometry at several levels
 
-The marker shows the pivot Rotatrix actually chose, which can differ from the
-geometry under the cursor. `NavigationSession` passes that point to the adapter
-for display in the captured viewport. It later passes no point to clear the
-marker when navigation is cleaned up.
+To help Rotatrix choose a center that fits the view,
+return the picked subobject's enclosing bounds in order: subobject, body,
+component, assembly, as available. The `bounds_path` field contains objects
+with a `bounds` field; retain the existing `point` and single `bounds` meanings.
+Use world-space boxes for the same instance and capture as the hit. A partial
+path is sufficient. See the [wire example](/spec/#821-bounds_path) and
+[Rotatrix compatibility](/reference/language-support/#rotatrix-compatibility)
+for driver support for adaptive Orbit framing.
 
-<Tabs syncKey="sdk-language">
-<TabItem label="Python">
+Supply geometry ancestry rather than selecting the preferred screen-fit level:
+Rotatrix owns that choice and blending. This adds result data to the existing
+resolver without changing its signature. Collect the path only when the resolver
+requests that pick; omit it when hierarchy information is unavailable. The four
+3D demos have flat scenes, so each pick reports one box for the object or ground
+it hit. Return the whole scene's extent separately when the server requests
+`model.bounds`. Keep genuine enclosing instances in a nested scene's path
+even when their boxes coincide with the scene extent.
 
-The `NavigationSession` calls `MyNavigationAdapter.show_pivot()` with the captured
-`MyApplication` as `context`, and a world-space point or
-`None` as `point`:
+<a id="pivot-display"></a>
+<a id="displaying-a-separate-anchor"></a>
 
-<Code lang="python" code={integrationSource.slice(integrationSource.indexOf('    def show_pivot('), integrationSource.indexOf('class MyQueryCapture:')).replace(/^ {4}/gm, '').trim()} />
-
-<SourceLink file="python_demo_3d_app/integration.py" symbol="MyNavigationAdapter.show_pivot" />
-
-The application's `set_pivot_marker()` displays the point; `None` clears it.
-
-</TabItem>
-<TabItem label="C#">
-
-<Code lang="csharp" code={csharpSource.slice(csharpSource.indexOf("    public void ShowPivot(object context, Vec3? point)")).split('\n')[0].trim()} />
-
-<SourceLink file="csharp_demo_3d_app/MyOpenAxisIntegration.cs" symbol="MyNavigationAdapter.ShowPivot" />
-
-`app.ShowPivot()` displays the point; `null` removes the marker.
-
-</TabItem>
-<TabItem label="TypeScript">
-
-`MyNavigationAdapter.showPivot()` delegates to the application's display API.
-The point belongs to the captured viewport; `undefined` clears the marker.
-
-<Code lang="typescript" code={typescriptSource.slice(typescriptSource.indexOf('  showPivot(context:'), typescriptSource.indexOf('// #endregion camera')).replace(/\r?\n}\s*$/, '').replace(/^ {2}/gm, '').trim()} />
-
-<SourceLink file="typescript_demo_3d_app/integration.ts" symbol="MyNavigationAdapter.showPivot" />
-
-</TabItem>
-<TabItem label="C++">
-
-`pivot(std::optional<Vec3>)` stores or clears the green camera marker and updates the application's orbit target when present. The SDK clears it on retirement. The demo also implements `object_pivot` and draws both using the [standard marker](/recommendations/pivot-appearance/#pivot-marker-appearance). Its SDK diagnostic collector supplies the separate subdued labeled pick crosshairs and bounds.
-
-<Code lang="cpp" code={cppSource.slice(cppSource.indexOf('    void show_pivot('), cppSource.indexOf('\n};', cppSource.indexOf('    void show_pivot('))).replace(/^ {4}/gm, '').trim()} />
-
-[C++ reference integration](/source/cpp_demo_3d_app/integration.hpp/).
-
-</TabItem>
-</Tabs>
-
-See [pivot display guidance](/recommendations/pivot-appearance/) when adapting
-the display to your application.
+[Display navigation markers](/guide/navigation-markers/#pivot-display) covers
+rendering the chosen pivot and its separate zoom anchor.
 
 ## Verification
 
-Check cursor/center independence, selection filtering, transformed bounds and
-picks, both projections, and portrait/landscape aspect ratios. Validate native
-display scaling and split viewports in your target application. A behind-eye
-pivot in orthographic view is currently rejected by the server.
+Check cursor/center independence, selection filtering, and transformed bounds
+and picks. Repeat in both projections, in portrait and landscape aspect ratios,
+and in split viewports. A behind-eye pivot in orthographic view is currently
+rejected by the server.
 
 For automated commands and coverage, use the demo READMEs: [Python](/examples/python_demo_3d_app/README.md), [C#](/examples/csharp_demo_3d_app/README.md), [TypeScript](/examples/typescript_demo_3d_app/README.md), and [C++](/examples/cpp_demo_3d_app/README.md).

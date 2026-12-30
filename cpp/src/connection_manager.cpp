@@ -2,6 +2,7 @@
 #include <openaxis/diagnostics.hpp>
 #include <openaxis/logging.hpp>
 #include "scheduled_work.hpp"
+#include "callback_boundary.hpp"
 #include <random>
 
 namespace openaxis {
@@ -58,10 +59,10 @@ void OpenAxisConnectionManager::notify(ConnectionStatus status) {
         }
         else if (p.status.state == "stopped")
             log("info", "connection stopped");
-    } catch (...) {}
+    } catch (...) { detail::report_callback_failure("connection log sink"); }
     if (p.status.state == "retrying") p.outage_logged = true;
     else if (p.status.state == "ready" || p.status.state == "stopped") p.outage_logged = false;
-    try { if (on_state) on_state(p.status); } catch (...) {}
+    if (on_state) detail::invoke_callback("connection.on_state", [callback = on_state, status = p.status] { callback(status); });
 }
 void OpenAxisConnectionManager::start() {
     auto &p = *impl_;
@@ -99,14 +100,22 @@ void OpenAxisConnectionManager::refresh_metadata() {
     const auto send = p.client.capture_navigation_sender();
     const auto metadata = p.options.metadata();
     if (!p.running || generation != p.generation || !p.client.connected()) return;
-    if (p.startup_deadline && diagnostic_time() >= *p.startup_deadline)
-        throw std::runtime_error("Connection startup timed out");
+    if (p.startup_deadline && diagnostic_time() >= *p.startup_deadline) {
+        changed(false, "Connection startup timed out");
+        return;
+    }
     auto announce = [&](const Value &message) {
-        if (!send(message)) throw std::runtime_error("metadata connection retired");
+        if (send(message)) return true;
+        // Retirement is an ordinary transport outcome, including when the host
+        // resumes after delaying scheduler callbacks. Never retire a replacement
+        // connection created by reentrant host work.
+        if (p.running && generation == p.generation)
+            changed(false, "metadata connection retired");
+        return false;
     };
-    announce({{"type", "tags"}, {"tags", metadata.tags}});
-    announce({{"type", "capabilities"}, {"capabilities", metadata.capabilities}});
-    if (metadata.axes) announce({{"type", "subscribe"}, {"axes", *metadata.axes}});
+    if (!announce({{"type", "tags"}, {"tags", metadata.tags}})) return;
+    if (!announce({{"type", "capabilities"}, {"capabilities", metadata.capabilities}})) return;
+    if (metadata.axes && !announce({{"type", "subscribe"}, {"axes", *metadata.axes}})) return;
     if (metadata.focused) announce({{"type", "focus"}, {"focused", *metadata.focused}});
 }
 void OpenAxisConnectionManager::changed(bool connected, const std::string &error) {

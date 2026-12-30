@@ -13,7 +13,7 @@ namespace OpenAxis.ConformanceTests
         {
             public volatile ConnectionState State;
             public int Attempts, Failures, Cleanup;
-            public bool Block;
+            public bool Block, RetireSend;
             public readonly List<Msg> Messages = new List<Msg>();
             private TaskCompletionSource<bool> _closed = Signal();
             private static TaskCompletionSource<bool> Signal() => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -40,7 +40,7 @@ namespace OpenAxis.ConformanceTests
                 return message =>
                 {
                     token.ThrowIfCancellationRequested();
-                    if (State != ConnectionState.Connected || generation != Attempts) throw new InvalidOperationException("retired");
+                    if (RetireSend || State != ConnectionState.Connected || generation != Attempts) throw new ConnectionRetiredException("retired");
                     lock (Messages) Messages.Add(message);
                     return Task.CompletedTask;
                 };
@@ -153,6 +153,44 @@ namespace OpenAxis.ConformanceTests
                 Check(states.Last() == ConnectionManagerState.Stopped);
                 Check(states.Count(state => state == ConnectionManagerState.Stopping) == (externalCancellation ? 0 : 1));
             }
+            client = new Client();
+            Exception? metadataError = null;
+            lifecycle = new OpenAxisConnectionManager(() => client.State, client.Connect, client.Disconnect, client.Wait, client.Capture,
+                () => { if (metadataError != null) throw metadataError; return new ConnectionMetadata(); }, policy);
+            run = lifecycle.StartAsync();
+            await Until(() => lifecycle.State == ConnectionManagerState.Ready);
+            client.RetireSend = true;
+            await lifecycle.RefreshMetadataAsync();
+            client.RetireSend = false;
+            await Until(() => client.Attempts == 2 && lifecycle.State == ConnectionManagerState.Ready);
+            foreach (var error in new Exception[] { new ArgumentException("provider bug"), new OperationCanceledException() })
+            {
+                metadataError = error;
+                try { await lifecycle.RefreshMetadataAsync(); Check(false); }
+                catch (Exception caught) { Check(ReferenceEquals(error, caught)); }
+                Check(client.Attempts == 2);
+            }
+            await lifecycle.StopAsync();
+
+            // Block a refresh provider while the owner starts a replacement.
+            client = new Client();
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            bool slow = false;
+            lifecycle = new OpenAxisConnectionManager(() => client.State, client.Connect, client.Disconnect, client.Wait, client.Capture,
+                () => { if (slow) { entered.Set(); release.Wait(); } return new ConnectionMetadata(); }, policy);
+            run = lifecycle.StartAsync();
+            await Until(() => lifecycle.State == ConnectionManagerState.Ready);
+            slow = true;
+            var refresh = Task.Run(() => lifecycle.RefreshMetadataAsync());
+            await Until(() => entered.IsSet);
+            await client.Disconnect();
+            await Until(() => client.Attempts == 2);
+            release.Set();
+            await refresh;
+            await Until(() => lifecycle.State == ConnectionManagerState.Ready);
+            Check(client.Attempts == 2 && client.Messages.Count == 4);
+            await lifecycle.StopAsync();
             return checks;
         }
     }

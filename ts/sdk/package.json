@@ -1,7 +1,7 @@
 {
   "name": "@openaxis/sdk",
-  "version": "1.0.0-rc.1",
-  "description": "TypeScript SDK for the OpenAxis 1.0 input protocol",
+  "version": "1.1.0",
+  "description": "TypeScript client SDK for the OpenAxis input protocol",
   "homepage": "https://openaxis.rotatrix.com/",
   "repository": {
     "type": "git",

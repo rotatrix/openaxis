@@ -11,14 +11,15 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
 
-PACKAGES = ("python", "typescript", "csharp", "cpp")
-PREFIXES = {"python": "py", "typescript": "ts", "csharp": "cs", "cpp": "cpp"}
+PACKAGES = ("python", "typescript", "csharp", "cpp", "rotatrix-integration")
+PREFIXES = {"python": "py", "typescript": "ts", "csharp": "cs", "cpp": "cpp", "rotatrix-integration": "rotatrix-integration"}
 NAMES = {"python": "openaxis (PyPI)", "typescript": "@openaxis/sdk (npm)",
-         "csharp": "OpenAxis (NuGet)", "cpp": "OpenAxis C++ source"}
+         "csharp": "OpenAxis (NuGet)", "cpp": "OpenAxis C++ source", "rotatrix-integration": "rotatrix-integration (PyPI)"}
 
 
 def source_version(repo, package):
@@ -29,6 +30,8 @@ def source_version(repo, package):
         if len(values) != 1:
             raise RuntimeError("Expected one Python version")
         version = values[0]
+    elif package == "rotatrix-integration":
+        version = tomllib.loads((repo / "py/rotatrix-integration/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     elif package == "typescript":
         version = json.loads((repo / "ts/sdk/package.json").read_text())["version"]
     elif package == "csharp":
@@ -46,9 +49,9 @@ def source_version(repo, package):
 
 
 def parse_release_tag(tag):
-    match = re.fullmatch(r"(py|ts|cs|cpp)/v([0-9][0-9A-Za-z.+-]*)", tag)
+    match = re.fullmatch(r"(py|ts|cs|cpp|rotatrix-integration)/v([0-9][0-9A-Za-z.+-]*)", tag)
     if not match:
-        raise RuntimeError("Expected py/v..., ts/v..., cs/v..., or cpp/v... release tag")
+        raise RuntimeError("Expected py/v..., ts/v..., cs/v..., cpp/v..., or rotatrix-integration/v... release tag")
     return next(k for k, v in PREFIXES.items() if v == match[1]), match[2]
 
 
@@ -146,8 +149,9 @@ def prepare(repo, root, selected, public, source):
     for package in selected:
         output = root / package
         output.mkdir()
-        if package == "python":
-            run(["uv", "build", "--no-sources", repo / "py/openaxis", "--out-dir", output], repo)
+        if package in ("python", "rotatrix-integration"):
+            source_dir = "py/openaxis" if package == "python" else "py/rotatrix-integration"
+            run(["uv", "build", "--no-sources", repo / source_dir, "--out-dir", output], repo)
             files = sorted([*output.glob("*.whl"), *output.glob("*.tar.gz")])
             if len(files) != 2:
                 raise RuntimeError("Expected one wheel and one source distribution.")
@@ -171,7 +175,7 @@ def prepare(repo, root, selected, public, source):
             run(["dotnet", "pack", "cs/OpenAxis/OpenAxis.csproj", "-c", "Release", "-o", output], repo)
             files = list(output.glob("*.nupkg"))
             version = files[0].name.removeprefix("OpenAxis.").removesuffix(".nupkg") if files else ""
-        if package != "python" and len(files) != 1:
+        if package not in ("python", "rotatrix-integration") and len(files) != 1:
             raise RuntimeError(f"Expected one {package} package.")
         for path in files:
             inspect(path)
@@ -224,6 +228,17 @@ def check(repo, root, manifest, selected):
                      "modules=list(pkgutil.walk_packages(openaxis.__path__,'openaxis.')); "
                      "[importlib.import_module(m.name) for m in modules]; "
                      "print('Imported',len(modules),'modules from',openaxis.__file__)"], work)
+        elif package == "rotatrix-integration":
+            for index, artifact in enumerate(files):
+                venv = work / f"venv-{index}"
+                run(["uv", "venv", venv, "--python", "3.12", "--no-project"], work)
+                python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+                cli = venv / ("Scripts/rotatrix-integration.exe" if os.name == "nt" else "bin/rotatrix-integration")
+                run(["uv", "pip", "install", "--python", python, artifact], work)
+                run([cli, "--help"], work)
+                probe = work / f"probe-{index}.py"
+                shutil.copyfile(repo / "scripts/check-integration-kit.py", probe)
+                run([python, "-I", probe, item["version"]], work)
         elif package == "typescript":
             manager = json.loads((repo / "package.json").read_text())["packageManager"]
             (work / "package.json").write_text(json.dumps({"private": True, "type": "module", "packageManager": manager}))
@@ -276,7 +291,9 @@ Console.WriteLine("Public types loaded: " + assembly.GetExportedTypes().Length);
 if (Protocol.Version != "openaxis/1.0") throw new Exception("Protocol mismatch");
 } }
 ''')
-            run(["dotnet", "restore", "--packages", work / "packages"], work)
+            # Keep the cache outside the project so MSBuild cannot pick up
+            # .NET 8 reference assemblies when resolving .NET Framework 4.8.
+            run(["dotnet", "restore", "--packages", consumer / "packages"], work)
             run(["dotnet", "build", "-c", "Release", "--no-restore"], work)
             run(["dotnet", "run", "-c", "Release", "--no-build", "-f", "net8.0"], work)
             if os.name == "nt":

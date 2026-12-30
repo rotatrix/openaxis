@@ -2,6 +2,7 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from openaxis._connection_retired import ConnectionRetiredError
 from openaxis.client import OpenAxisClient
 from openaxis.connection_manager import (
     OpenAxisConnectionManager, ConnectionMetadata, ConnectionManagerState, RetryPolicy,
@@ -36,7 +37,7 @@ class Client(OpenAxisClient):
 
         async def send(message):
             if generation != self.attempts or self.state != ConnectionState.CONNECTED:
-                raise ConnectionError("retired")
+                raise ConnectionRetiredError("retired")
             self.messages.append((generation, message.pack()))
         return send
 
@@ -248,8 +249,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         await client.disconnect()
         await until(lambda: client.attempts == 2)
         release.set()
-        with self.assertRaises(ConnectionError):
-            await updating
+        await updating
         await until(lambda: lifecycle.state == ConnectionManagerState.READY)
         self.assertEqual([generation for generation, _ in client.messages], [1, 1, 2, 2])
         await lifecycle.stop()
@@ -260,3 +260,45 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 RetryPolicy(**values)
         with self.assertRaises(ValueError):
             self.make(Client(), startup_timeout=0)
+
+    async def test_refresh_retirement_recovers_but_provider_errors_and_cancellation_escape(self):
+        client = Client()
+        failure = None
+        def metadata():
+            if failure is not None:
+                raise failure
+            return ConnectionMetadata()
+        lifecycle = self.make(client, metadata=metadata)
+        run = asyncio.create_task(lifecycle.run())
+        await until(lambda: lifecycle.state == ConnectionManagerState.READY)
+        original = client._capture_navigation_sender
+        async def retired(message):
+            raise ConnectionRetiredError("closed during send")
+        client._capture_navigation_sender = lambda: retired
+        await lifecycle.refresh_metadata()
+        client._capture_navigation_sender = original
+        await until(lambda: client.attempts == 2 and lifecycle.state == ConnectionManagerState.READY)
+        for error in (ValueError("bad metadata"), ConnectionError("provider bug"), asyncio.CancelledError()):
+            failure = error
+            with self.assertRaises(type(error)):
+                await lifecycle.refresh_metadata()
+            self.assertEqual(client.attempts, 2)
+        await lifecycle.stop()
+        self.assertTrue(run.done())
+
+    async def test_real_sender_classifies_only_transport_errors(self):
+        from openaxis.types import Tags
+        client = OpenAxisClient(client_name="sender-errors")
+        socket = AsyncMock()
+        client._ws = socket
+        client._set_state(ConnectionState.CONNECTED)
+        send = client._capture_navigation_sender()
+        socket.send.side_effect = OSError("socket lost")
+        with self.assertRaises(ConnectionRetiredError):
+            await send(Tags(tags=()))
+        socket.send.side_effect = ValueError("unexpected bug")
+        with self.assertRaises(ValueError):
+            await send(Tags(tags=()))
+        socket.send.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await send(Tags(tags=()))

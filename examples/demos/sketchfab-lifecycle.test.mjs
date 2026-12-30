@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { PerspectiveCamera } from 'three';
-import { AsyncNavigationSession, NavigationDiagnostics, DIAGNOSTIC_COLORS, UNAVAILABLE } from '../../ts/sdk/dist/index.js';
+import { AsyncNavigationSession, NavigationDiagnostics, DIAGNOSTIC_COLORS, DEFAULT_MARKER_STYLES, UNAVAILABLE } from '../../ts/sdk/dist/index.js';
+import { markerBitmap } from './lib/marker-bitmap.js';
 import { SketchfabCamera, callApi } from './lib/sketchfab-camera.js';
 import { createSketchfabNavigation, cloneCamera, pivotScreen, measureTranslationScale, SKETCHFAB_NAVIGATION_TAGS } from './lib/sketchfab-navigation.js';
 
@@ -16,6 +17,13 @@ test('viewer readiness auto-connects CAD metadata; pause and page-cache resume p
     getBoundingClientRect:()=>({left:330,top:0,width:900,height:600}),
   }]));
   const element=id=>{assert.ok(elements.has(id),`unknown UI element ${id}`);return elements.get(id);};
+  const glyphs = new Set();
+  element('stage').appendChild = canvas => glyphs.add(canvas);
+  function createElement() {
+    return {style:{}, setAttribute(){}, remove(){glyphs.delete(this);},
+      getContext:()=>({createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),
+        putImageData: image => { assert.ok(image.data.some(value => value > 0)); }})};
+  }
   element('model').value='faef9fe5ace445e7b2989d1c1ece361c';
   element('model-select').options=[...html.matchAll(/<option value="([^"]+)"/g)].map(([,value])=>({value}));
   element('sdk-diagnostics-panel').open=true;
@@ -26,7 +34,7 @@ test('viewer readiness auto-connects CAD metadata; pause and page-cache resume p
     getFov(cb){cb(null,45);},setFov(v,cb){cb(null);},setCameraRoll(v,cb){rollWrites++;cb(null);},
     setCameraLookAt(p,t,d,cb){cb(null);},setUserInteraction(v,cb){cb(null);},pickFromScene(a,b,cb){cb(null);}};
   class Client {state='disconnected';attachNavigation(){return ()=>{};}captureNavigationSender(){return ()=>{};} }
-  const scope={SketchfabCamera,callApi,createSketchfabNavigation,cloneCamera,pivotScreen,measureTranslationScale,SKETCHFAB_NAVIGATION_TAGS,
+  const scope={SketchfabCamera,callApi,createSketchfabNavigation,cloneCamera,pivotScreen,measureTranslationScale,SKETCHFAB_NAVIGATION_TAGS,markerBitmap,
     PerspectiveCamera,OpenAxisClient:Client,AsyncNavigationSession,NavigationDiagnostics,DIAGNOSTIC_COLORS,UNAVAILABLE,
     NavigationDiagnosticOverlay:class {clear(){}draw(){}dispose(){}},
     createStatusHUD:()=>Object.assign(()=>{},{setPaused(){}}),
@@ -36,8 +44,8 @@ test('viewer readiness auto-connects CAD metadata; pause and page-cache resume p
       pause(){pause=true;opts.onPauseChange(true);},resume(){pause=false;starts++;opts.onPauseChange(false);},
       async destroy(){destroyed=true;},
     };},
-    document:{getElementById:element,querySelectorAll:()=>[],body:{classList:{toggle(){}}},addEventListener(){}},
-    window:{Sketchfab:class {init(uid,opts){options=opts;opts.success(api);}}},
+    document:{getElementById:element,createElement,querySelectorAll:()=>[],body:{classList:{toggle(){}}},addEventListener(){}},
+    window:{devicePixelRatio:2,Sketchfab:class {init(uid,opts){options=opts;opts.success(api);}}},
     addEventListener(name,fn){events.set(name,fn);},requestAnimationFrame:()=>1,cancelAnimationFrame(){},
     setTimeout:()=>1,clearTimeout(){},performance,console,
   };
@@ -67,6 +75,18 @@ test('viewer readiness auto-connects CAD metadata; pause and page-cache resume p
   assert.equal(scope.inspect().binding,beforeAlt,'Alt release preserves navigation context');
   assert.equal(pause,false);
   const {host,binding}=scope.inspect();
+  host.adapter.showNavigationMarkers(binding, 'camera', [
+    {role:'pivot',point:[0,0,0],style:DEFAULT_MARKER_STYLES.pivot},
+    {role:'anchor',point:[.1,0,0],style:DEFAULT_MARKER_STYLES.anchor},
+  ]);
+  assert.equal(glyphs.size, 2);
+  for (const glyph of glyphs) {
+    assert.equal(glyph.width, 22);
+    assert.equal(glyph.style.width, '11px');
+    assert.equal(glyph.hidden, false);
+  }
+  host.adapter.showNavigationMarkers(binding, 'camera', []);
+  assert.equal(glyphs.size, 0);
   const base=await (await host.adapter.beginQuery(binding)).resolve('navigation.translation_scale');
   assert.ok(base>0);
   element('travel-speed').value='4';

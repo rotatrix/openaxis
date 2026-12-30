@@ -29,7 +29,11 @@ pnpm -C examples/typescript_demo_3d_app test
 ```
 
 These check TypeScript types, application geometry, adapters and lifecycle.
-Use the browser and manual checks above for rendering and device behavior.
+With the demos development server running, open
+`/demos/tests/marker-depth.html` for the WebGL framebuffer check. It exercises
+perspective and orthographic cameras at 1× and 2× pixel ratios, partial occlusion,
+style replacement, and clearing. The diagnostic fixture at
+`/demos/tests/diagnostic-overlay.html` shows numbered bounds labels as the camera moves.
 
 ## Browser lifecycle
 

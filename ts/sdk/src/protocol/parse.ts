@@ -10,14 +10,15 @@ import type {
   WorldOrientation,
   Target,
   SdkInfo,
+  ViewportBoundsValue,
 } from "./types.js";
 
 const STANDARD_TYPES = new Set([
   "hello", "hello_ack", "heartbeat", "error", "request", "response",
   "tags", "focus", "capabilities", "subscribe", "axes", "motion_start", "motion_end",
-  "motion_cancel", "viewport.settled", "buttons", "frame", "navigation.state",
+  "motion_cancel", "viewport.settled", "viewport.bounds", "buttons", "frame", "navigation.state",
   "camera.pose", "camera.delta", "camera.pivot", "object.pose", "object.delta",
-  "object.pivot",
+  "object.pivot", "navigation.marker_styles",
 ]);
 
 export class ProtocolValidationError extends Error {
@@ -168,6 +169,27 @@ function parseSdk(value: unknown): SdkInfo {
     version: stringValue(required(map, "version", "hello.sdk"), "hello.sdk.version") };
 }
 
+export function parseViewportBoundsValue(value: unknown): ViewportBoundsValue {
+  const map = asMap(value, "viewport.bounds");
+  const raw = required(map, "bounds", "viewport.bounds");
+  if (raw === null) return { bounds: null };
+  const bounds = asMap(raw, "bounds"), rect = asMap(required(bounds, "rect", "bounds"), "bounds.rect");
+  const result: ViewportBoundsValue = { bounds: {
+    coordinate_space: stringValue(required(bounds, "coordinate_space", "bounds"), "bounds.coordinate_space"),
+    rect: { x: finiteValue(required(rect, "x", "rect"), "rect.x"), y: finiteValue(required(rect, "y", "rect"), "rect.y"),
+      width: positiveValue(required(rect, "width", "rect"), "rect.width"), height: positiveValue(required(rect, "height", "rect"), "rect.height") },
+  } };
+  if ("window" in bounds) {
+    const window = asMap(bounds.window, "bounds.window");
+    result.bounds!.window = { kind: stringValue(required(window, "kind", "window"), "window.kind"), id: stringValue(required(window, "id", "window"), "window.id") };
+    const { kind, id } = result.bounds!.window;
+    const maximum = kind === "win32-hwnd" ? "18446744073709551615" : ["x11-xid", "macos-window-number"].includes(kind) ? "4294967295" : undefined;
+    if (maximum && (/^[1-9][0-9]*$/.exec(id)?.[0] !== id || id.length > maximum.length || (id.length === maximum.length && id > maximum)))
+      fail("window.id must be a canonical unsigned decimal native window ID");
+  }
+  return result;
+}
+
 /** Validate a decoded MessagePack value and normalize every standard message. */
 export function parseMessage(value: unknown): OpenAxisMessage {
   const map = asMap(value, "OpenAxis message");
@@ -206,6 +228,7 @@ export function parseMessage(value: unknown): OpenAxisMessage {
       return result;
     }
     case "viewport.settled": return { type };
+    case "viewport.bounds": return { type, ...parseViewportBoundsValue(map), ...("gesture_id" in map ? { gesture_id: integerValue(map.gesture_id, "viewport.bounds.gesture_id") } : {}) };
     case "buttons": return { type, buttons: integerValue(required(map, "buttons", type), "buttons.buttons") };
     case "frame": return {
       type,
@@ -244,7 +267,9 @@ export function parseMessage(value: unknown): OpenAxisMessage {
       if ("delta_id" in map) result.delta_id = integerValue(map.delta_id, "camera.delta.delta_id");
       return result;
     }
-    case "camera.pivot": return { type, gesture_id: integerValue(required(map, "gesture_id", type), "camera.pivot.gesture_id"), point: vec3Value(required(map, "point", type), "camera.pivot.point") };
+    case "navigation.marker_styles": return { type, roles: asMap(required(map, "roles", type), "navigation.marker_styles.roles") };
+    case "object.pivot":
+    case "camera.pivot": return { type, gesture_id: integerValue(required(map, "gesture_id", type), `${type}.gesture_id`), point: vec3Value(required(map, "point", type), `${type}.point`), ...("anchor" in map ? { anchor: map.anchor === null ? null : vec3Value(map.anchor, `${type}.anchor`) } : {}) };
     case "object.pose": {
       rejectObjectProjection(map);
       const result: StandardMessage = {
@@ -268,7 +293,6 @@ export function parseMessage(value: unknown): OpenAxisMessage {
       if ("delta_id" in map) result.delta_id = integerValue(map.delta_id, "object.delta.delta_id");
       return result;
     }
-    case "object.pivot": return { type, gesture_id: integerValue(required(map, "gesture_id", type), "object.pivot.gesture_id"), point: vec3Value(required(map, "point", type), "object.pivot.point") };
   }
   return fail(`Unsupported standard message type: ${type}`);
 }

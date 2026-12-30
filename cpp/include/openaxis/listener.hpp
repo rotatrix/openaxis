@@ -11,6 +11,7 @@ struct OpenAxisListener {
     virtual void on_buttons(std::int64_t) {}
     virtual void on_motion_start(std::int64_t) {}
     virtual void on_motion_end(std::int64_t) {}
+    virtual void on_navigation_marker_styles(const NavigationMarkerStyles &) {}
     virtual void on_navigation_state(const NavigationState &) {}
     virtual void on_camera_pose(const CameraPose &) {}
     virtual void on_camera_pivot(const CameraPivot &) {}

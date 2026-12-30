@@ -72,6 +72,43 @@ Observer and pivot-rendering failures must not change navigation outcomes. A
 setter that committed is still successful if later diagnostic rendering fails.
 Native transaction commit/rollback is not session cleanup.
 
+## Error boundaries
+
+Ordinary disconnects, expired connections and timeouts are operation outcomes,
+not host programming errors. Report failure through the operation result or
+connection lifecycle and recover when the operation supports it. Never apply
+recovery from a stale connection to a replacement connection. Metadata refresh
+uses a transport-specific retirement signal, separate from provider or serialization
+errors. Python, C# and TypeScript supervisors signal the captured attempt and let
+its owner clean up and reconnect; a refresh must not disconnect whichever socket
+happens to be current later. Preserve caller cancellation independently of transport
+cancellation. These coordinator rules need execution-order regression tests, not
+new wire protocol fixtures.
+
+Explicit invalid arguments, ownership violations, metadata-provider bugs and
+host scheduler enqueue failures must remain visible to their caller. Restore
+bookkeeping before propagating: a rejected enqueue must not leave a permanent
+"already queued" flag. Do not put a catch-all around an entire SDK dispatch loop
+that hides internal invariant failures or abandons the rest of its work.
+
+Asynchronous host notifications have no original caller to receive an exception.
+Catch at the individual callback boundary, report its role and exception detail,
+and continue unrelated callbacks and mandatory cleanup. Apply the same isolation
+to callbacks invoked during disconnect cleanup. A failed navigation adapter
+operation must produce a failed operation rather than a success acknowledgement;
+keep its diagnostic detail. Passive observer failures must not alter navigation.
+Do not route a callback error back through that same callback. Diagnostic failures
+must not replace the original exception or recurse indefinitely.
+
+For C++, direct synchronous request/cancel callback errors still propagate to
+the explicit caller; later response/timeout completions and disconnect cleanup
+are isolated and logged. This preserves caller-visible programming errors without
+letting an asynchronous completion abort an unrelated host event.
+
+Test these boundaries with throwing callbacks: other requests still complete,
+cleanup reaches its terminal state, reconnect works, and diagnostics preserve the
+original error. Separately test that invalid explicit calls still throw.
+
 ## Test changes at two levels
 
 Shared traces in `fixtures/openaxis-1.0/session.json` exercise state transitions

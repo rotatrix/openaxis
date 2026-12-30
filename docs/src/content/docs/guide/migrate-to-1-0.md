@@ -3,13 +3,13 @@ title: Migrating from 0.2 to 1.0
 description: Breaking protocol changes and integration migration steps.
 ---
 
-OpenAxis 1.0 keeps the transport and high-rate streams recognizable, but
+OpenAxis protocol 1.0 keeps the transport and high-rate streams recognizable, but
 replaces Navigation's implicit initial-state handshake with server-directed,
 correlated queries. Draft 0.2 and 1.0 are not wire-compatible: a client must
 send the new protocol identifier and use the 1.0 Navigation handshake. A server
 may implement both versions as separate sessions, but 1.0 does not require it.
 
-| Area | Draft 0.2 | OpenAxis 1.0 |
+| Area | Draft 0.2 | OpenAxis protocol 1.0 |
 |---|---|---|
 | Protocol identifier | `openaxis/0.2` | `openaxis/1.0` |
 | Navigation opt-in | `capabilities: ["3d"]` | `capabilities: ["navigation"]`; optional `commands` capability added. |

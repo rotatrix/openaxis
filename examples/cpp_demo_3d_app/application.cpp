@@ -79,8 +79,8 @@ void MyApplication::reset() {
         m.pose = m.initial;
     selected = editing = -1;
     undo.clear();
-    pivot.reset();
-    object_pivot.reset();
+    camera_markers = {};
+    object_markers = {};
     ++generation;
     if (on_context_changed) on_context_changed();
 }
@@ -341,31 +341,26 @@ void MyApplication::render() const {
     auto orientation = Q::from_rotvec(camera.r);
     auto right = orientation.rotate({1, 0, 0});
     auto up = orientation.rotate({0, 1, 0});
-    for (auto point : {pivot, object_pivot}) {
-        if (!point || !project(*point)) continue;
-        auto local = orientation.inverse().rotate(*point - camera.t);
-        double span = camera.fov > 0 ? 2 * -local.z * std::tan(camera.fov / 2) : camera.ortho_extent;
-        double radius = 4 * span / std::max(height, 1);
-        for (bool hidden : {false, true}) {
-            glDepthFunc(hidden ? GL_GREATER : GL_LEQUAL);
-            float alpha = hidden ? .2f : 1.f;
-            glColor4f(0, 1, 0, alpha);
-            glBegin(GL_TRIANGLE_FAN);
-            vertex(*point);
-            for (int i = 0; i <= 64; ++i) {
-                double a = i * 6.283185307179586 / 64;
-                vertex(*point + (right * std::cos(a) + up * std::sin(a)) * radius);
+    for (const auto *group : {&camera_markers, &object_markers}) {
+        if (group->generation != generation || (group->object >= 0 && group->object != editing)) continue;
+        for (const auto &marker : group->markers) {
+            const auto point = marker.point;
+            if (!project(point)) continue;
+            const auto local = orientation.inverse().rotate(point - camera.t);
+            const double span = camera.fov > 0 ? 2 * -local.z * std::tan(camera.fov / 2) : camera.ortho_extent;
+            const double scale = span * logical_to_framebuffer / std::max(framebuffer_height, 1);
+            auto at = [&](double x, double y) { vertex(point + (right*x + up*y)*scale); };
+            const auto layers = marker.style.triangle_layers();
+            for (bool hidden : {false, true}) {
+                glDepthFunc(hidden ? GL_GREATER : GL_LEQUAL);
+                for (const auto &layer : layers) {
+                    const auto &rgb = layer.color;
+                    glColor4ub(rgb[0], rgb[1], rgb[2], hidden ? 51 : 255);
+                    glBegin(GL_TRIANGLES);
+                    for (const auto &v : layer.vertices) at(v[0], v[1]);
+                    glEnd();
+                }
             }
-            glEnd();
-            glColor4f(0, 0, 0, alpha);
-            glBegin(GL_TRIANGLE_STRIP);
-            for (int i = 0; i <= 64; ++i) {
-                double a = i * 6.283185307179586 / 64;
-                auto offset = (right * std::cos(a) + up * std::sin(a)) * radius;
-                vertex(*point + offset);
-                vertex(*point + offset * (5.5 / 4));
-            }
-            glEnd();
         }
     }
     glPopAttrib();

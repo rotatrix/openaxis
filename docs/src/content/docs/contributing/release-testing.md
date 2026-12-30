@@ -18,7 +18,7 @@ packages do not need a release to match another package's version.
 Record the released package versions and validated source commit in the release
 notes. That commit also identifies the conformance fixtures used for validation.
 Use package-specific release tags such as `py/v1.0.1`,
-`ts/v1.1.0`, `cs/v1.0.1` and `cpp/v1.0.1`; use `protocol/v1.0.0`
+`ts/v1.1.0`, `cs/v1.0.1`, `cpp/v1.0.1`, and `rotatrix-integration/v0.1.0`; use `protocol/v1.0.0`
 for a specification release. Create public tags against the published source
 commit. Published tags and package artifacts are immutable.
 
@@ -40,23 +40,54 @@ require a new version. Rerun transient failures on the same tag without moving i
 ## Automated checks
 
 The public repository's **SDK packages** GitHub Actions workflow checks Python,
-TypeScript, C#, and C++ source packages on pushes to `master` and pull requests targeting it.
+TypeScript, C#, C++ source packages, and the Rotatrix integration kit on pushes to `master` and pull requests targeting it.
 It builds archives, tests clean installations, and runs SDK tests. Build summaries
 show package versions, source commits, archive checksums, and the npm dist-tag.
 
-To release, push the selected SDK's tag on a reviewed public commit already on
-`master`. The tag version must match the SDK's checked-in version and built package
+To release, push the selected package's tag on a reviewed public commit already on
+`master`. The tag version must match the package's checked-in version and built package
 metadata. Python uses its native version spelling, for example `py/v1.0.0rc1`;
 the other SDKs use `ts/v1.0.0-rc.1`, `cs/v1.0.0-rc.1`, or `cpp/v1.0.0-rc.1`.
 Push each tag individually.
 
-The tag run builds and checks only the selected SDK, then waits for environment
+The tag run builds and checks only the selected package, then waits for environment
 approval in a job named with its package and version. Approval publishes those
 exact artifacts through trusted publishing. C++ builds and tests a source archive
 instead of uploading to a registry. A GitHub Release is created afterward, marked
-as a prerelease for RC versions; C++ attaches its checked source archive.
+as a prerelease for prerelease versions; C++ attaches its checked source archive.
 Manual workflow runs check one package and cannot publish, even when run on a tag.
 Package installation checks supplement the platform and interactive checks below.
+
+### Rotatrix integration kit
+
+The kit releases independently from the OpenAxis client SDK and Rotatrix app.
+Set its version in `py/rotatrix-integration/pyproject.toml` and
+`py/rotatrix-integration/src/rotatrix_integration/__init__.py`. The clean-install
+check verifies that both versions agree. Python 3.12 or newer is required.
+
+From the OpenAxis root, prepare and check the wheel and source distribution:
+
+```sh
+uv run --no-project scripts/package-release.py prepare --package rotatrix-integration
+uv run --no-project scripts/package-release.py check --package rotatrix-integration
+uv run --no-project --python 3.12 --with pytest --with ./py/rotatrix-integration python -m pytest py/rotatrix-integration/tests
+```
+
+Each archive is installed in a fresh environment. The check runs the installed
+CLI, builds and extracts a sample integration with its vendored kit, and starts
+its manager in an isolated worker. Artifacts and consumer environments remain
+under `build/packages/` for inspection. A second build at the same commit needs a
+fresh `--artifacts` directory under `build/`; pass it to both commands.
+
+After review and publication of the source to public `master`, pushing the
+matching tag (for example `rotatrix-integration/v0.1.0`) starts the release.
+The workflow uses the `publish-rotatrix-integration` GitHub environment and
+publishes to the `rotatrix-integration` PyPI project. Configure that project's
+Trusted Publisher for owner `rotatrix`, repository `openaxis`, workflow
+`packages.yml`, and environment `publish-rotatrix-integration`. For a new project,
+use a [pending publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/).
+Configure the GitHub environment with a release reviewer and the tag rule
+`rotatrix-integration/v*` before pushing a release tag.
 
 ### TypeScript and documentation
 

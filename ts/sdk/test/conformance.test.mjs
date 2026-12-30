@@ -32,7 +32,7 @@ function close(actual, expected, tolerance, context = "value") {
   for (const [key, value] of Object.entries(expected)) close(actual[key], value, tolerance, `${context}.${key}`);
 }
 
-test("shared OpenAxis 1.0 message fixtures", async () => {
+test("shared openaxis/1.0 wire message fixtures", async () => {
   const fixture = await readFixture("messages.json");
   assert.equal(PROTO_VERSION, fixture.protocol);
   for (const entry of fixture.valid_messages) assert.deepEqual(packMessage(parseMessage(entry.message)), entry.message, entry.name);

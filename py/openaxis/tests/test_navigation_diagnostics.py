@@ -236,6 +236,66 @@ def test_shared_presentation_fixture():
     assert json.loads(json.dumps(COLORS)) == fixture['colors']
 
 
+def hierarchy_frame(facts):
+    d = NavigationDiagnostics(enabled=True, log=lambda *_: None)
+    q = SimpleNamespace(request_id=1, gesture_id=1, values=tuple(facts), first=())
+    d.observe('query_started', query=q)
+    d.set_context('view')
+    for name, value in facts.items():
+        d.observe('fact', query=q, name=name, value=value, duration_ms=0, error=None)
+    d.observe('query_completed', query=q, result={}, duration_ms=0)
+    return d, d.presentation()
+
+
+def test_shared_hierarchy_presentation_fixture():
+    import json
+    from pathlib import Path
+    from dataclasses import asdict
+    fixture = json.loads((Path(__file__).parents[3]/'fixtures/openaxis-1.0/diagnostic-presentation.json').read_text(encoding='utf-8'))['hierarchy']
+    d, frame = hierarchy_frame(fixture['facts'])
+    assert json.loads(json.dumps([asdict(box) for box in frame.boxes])) == fixture['boxes']
+    assert len(frame.segments) == fixture['segment_count']
+    assert all(segment.opacity == .35 for segment in frame.segments)
+    fixture['facts']['pick.cursor']['bounds_path'][0]['bounds']['max'][0] = 999
+    assert d.presentation().boxes == frame.boxes
+    d.set_context('another view')
+    assert not d.presentation().boxes and not d.presentation().segments
+    d.set_enabled(False)
+    assert not d.presentation().boxes
+
+
+def test_hierarchy_preserves_repeated_indexes_and_merges_matching_roles():
+    small = {'min': [0,0,0], 'max': [1,1,1]}
+    big = {'min': [-1,-1,-1], 'max': [2,2,2]}
+    pick = {'point': [0,0,0], 'bounds': big,
+            'bounds_path': [{'bounds': small}, {'bounds': small}, {'bounds': big}]}
+    _, frame = hierarchy_frame({'pick.cursor': pick, 'pick.cursor.selection': pick,
+                                'model.bounds': big, 'selection.bounds': big})
+    assert [box.label for box in frame.boxes] == ['0 · 1', '2 · pick bounds · model · selection']
+    assert len(frame.segments) == 2*12 + 2*3
+
+
+def test_different_hierarchies_qualify_indexes_and_do_not_merge_different_boxes():
+    small = {'min': [0,0,0], 'max': [1,1,1]}
+    other = {'min': [0,0,0], 'max': [1,1,1.00001]}
+    _, frame = hierarchy_frame({
+        'pick.cursor': {'point': [0,0,0], 'bounds_path': [{'bounds': small}]},
+        'pick.viewport_center': {'point': [0,0,0], 'bounds_path': [{'bounds': other}]},
+    })
+    assert [box.label for box in frame.boxes] == ['pick.cursor[0]', 'pick.viewport_center[0]']
+    assert len(frame.segments) == 2*12 + 2*3
+
+
+def test_partial_or_invalid_paths_preserve_indexes_and_legacy_fallback():
+    bounds = {'min': [0,0,0], 'max': [1,1,1]}
+    for path in (None, [], 'bad', [None, {'bounds': {'min':[0,0,0], 'max':[-1,1,1]}}]):
+        _, frame = hierarchy_frame({'pick.cursor': {'point': [0,0,0], 'bounds': bounds, 'bounds_path': path}})
+        assert not frame.boxes
+        assert len(frame.segments) == 15
+    _, frame = hierarchy_frame({'pick.cursor': {'point': [0,0,0], 'bounds_path': [None, {'bounds': bounds}]}})
+    assert frame.boxes[0].label == '1'
+
+
 def test_custom_retention_history_and_expiry():
     now = [10.]
     d = NavigationDiagnostics(enabled=True,clock=lambda:now[0],retention=2.5,history_limit=2)

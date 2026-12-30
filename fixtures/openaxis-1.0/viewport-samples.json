@@ -1,0 +1,20 @@
+{
+  "valid": [
+    {"bounds":null},
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":1200,"height":900}}},
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":1200,"height":900},"window":{"kind":"win32-hwnd","id":"18446744073709551615"}}},
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":1200,"height":900},"window":{"kind":"x11-xid","id":"4294967295"}}},
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":1200,"height":900},"window":{"kind":"x11-xid","id":"1"}}},
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":1200,"height":900},"window":{"kind":"wayland-ext-foreign-toplevel","id":"opaque-7"}}},
+    {"bounds":{"coordinate_space":"desktop-relative","rect":{"x":-480.25,"y":15.5,"width":320.5,"height":180.75},"window":{"kind":"macos-window-number","id":"21"}}},
+    {"bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":1200,"height":900}}}
+  ],
+  "invalid": [
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":1200,"height":900},"window":{"kind":"x11-xid","id":"4294967296"}}},
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":1200,"height":900},"window":{"kind":"macos-window-number","id":"03"}}},
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":1200,"height":900},"window":{"kind":"win32-hwnd","id":"18446744073709551616"}}},
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":1200,"height":900},"window":{"kind":"win32-hwnd","id":"0"}}},
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":1200,"height":-1}}},
+    {"bounds":{"coordinate_space":"client-relative","rect":{"x":0,"y":0,"width":0,"height":900}}}
+  ]
+}

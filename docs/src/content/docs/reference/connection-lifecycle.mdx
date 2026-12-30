@@ -154,8 +154,12 @@ Supply a callback returning `ConnectionMetadata` with `tags`, `capabilities`, op
 `axes` and optional `focused`. The manager reads it after each handshake and announces
 the snapshot before reporting `ready`. Call `connection.refresh_metadata()` on the
 application thread after changing that state; it publishes synchronously when connected
-and does nothing while offline. Startup snapshot failures enter retry backoff; explicit
-refresh failures propagate to the caller. Low-level client setters send only on the
+and does nothing while offline. Startup snapshot failures enter retry backoff. In the
+next C++ release, transport retirement during refresh enters normal recovery without
+throwing; provider and metadata validation errors still propagate to explicit callers.
+The published `cpp/v1.0.0-rc.1` can throw on retirement, so hosts using it must contain
+refresh errors at their event boundary and continue servicing the scheduler.
+Low-level client setters send only on the
 current connection and do not retain values for replay.
 
 </TabItem>

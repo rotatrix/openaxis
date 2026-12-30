@@ -213,6 +213,246 @@
         "values": {},
         "first": null
       }
+    },
+    {
+      "name": "1.1 viewport.bounds",
+      "params": {
+        "values": [
+          "viewport.bounds"
+        ],
+        "first": [
+          "viewport.bounds",
+          "unused"
+        ]
+      },
+      "facts": {
+        "viewport.bounds": {
+          "bounds": {
+            "coordinate_space": "client-relative",
+            "rect": {
+              "x": -10.5,
+              "y": 60,
+              "width": 1200,
+              "height": 800
+            },
+            "window": {
+              "kind": "wayland-ext-foreign-toplevel",
+              "id": "exported-window"
+            }
+          }
+        }
+      },
+      "calls": [
+        "viewport.bounds"
+      ],
+      "result": {
+        "values": {
+          "viewport.bounds": {
+            "bounds": {
+              "coordinate_space": "client-relative",
+              "rect": {
+                "x": -10.5,
+                "y": 60,
+                "width": 1200,
+                "height": 800
+              },
+              "window": {
+                "kind": "wayland-ext-foreign-toplevel",
+                "id": "exported-window"
+              }
+            }
+          }
+        },
+        "first": {
+          "name": "viewport.bounds",
+          "value": {
+            "bounds": {
+              "coordinate_space": "client-relative",
+              "rect": {
+                "x": -10.5,
+                "y": 60,
+                "width": 1200,
+                "height": 800
+              },
+              "window": {
+                "kind": "wayland-ext-foreign-toplevel",
+                "id": "exported-window"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "1.1 pick.cursor",
+      "params": {
+        "values": [
+          "pick.cursor"
+        ],
+        "first": [
+          "pick.cursor",
+          "unused"
+        ]
+      },
+      "facts": {
+        "pick.cursor": {
+          "point": [
+            1,
+            2,
+            3
+          ],
+          "bounds": {
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              4,
+              4,
+              4
+            ]
+          },
+          "bounds_path": [
+            {
+              "bounds": {
+                "min": [
+                  0,
+                  0,
+                  0
+                ],
+                "max": [
+                  2,
+                  3,
+                  4
+                ]
+              }
+            },
+            {
+              "bounds": {
+                "min": [
+                  0,
+                  0,
+                  0
+                ],
+                "max": [
+                  10,
+                  10,
+                  10
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "calls": [
+        "pick.cursor"
+      ],
+      "result": {
+        "values": {
+          "pick.cursor": {
+            "point": [
+              1,
+              2,
+              3
+            ],
+            "bounds": {
+              "min": [
+                0,
+                0,
+                0
+              ],
+              "max": [
+                4,
+                4,
+                4
+              ]
+            },
+            "bounds_path": [
+              {
+                "bounds": {
+                  "min": [
+                    0,
+                    0,
+                    0
+                  ],
+                  "max": [
+                    2,
+                    3,
+                    4
+                  ]
+                }
+              },
+              {
+                "bounds": {
+                  "min": [
+                    0,
+                    0,
+                    0
+                  ],
+                  "max": [
+                    10,
+                    10,
+                    10
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "first": {
+          "name": "pick.cursor",
+          "value": {
+            "point": [
+              1,
+              2,
+              3
+            ],
+            "bounds": {
+              "min": [
+                0,
+                0,
+                0
+              ],
+              "max": [
+                4,
+                4,
+                4
+              ]
+            },
+            "bounds_path": [
+              {
+                "bounds": {
+                  "min": [
+                    0,
+                    0,
+                    0
+                  ],
+                  "max": [
+                    2,
+                    3,
+                    4
+                  ]
+                }
+              },
+              {
+                "bounds": {
+                  "min": [
+                    0,
+                    0,
+                    0
+                  ],
+                  "max": [
+                    10,
+                    10,
+                    10
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
     }
   ]
 }

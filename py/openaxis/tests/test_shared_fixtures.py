@@ -37,6 +37,43 @@ def _semantic(value):
     return value
 
 
+class NavigationMarkerFixturesTest(unittest.TestCase):
+    def test_reference_styles_and_rgba(self):
+        from dataclasses import asdict
+        from openaxis.markers import DEFAULT_STYLES, MAX_BITMAP_SIDE, pivot_markers, resolve_styles
+        cases = _load("markers.json")
+        self.assertEqual(MAX_BITMAP_SIDE, cases["max_bitmap_side"])
+        self.assertEqual({k: _semantic(asdict(v)) for k, v in DEFAULT_STYLES.items()}, cases["defaults"])
+        snapshot = unpack_msg(cases["styles"])
+        self.assertEqual(snapshot.pack(), cases["styles"])
+        styles = resolve_styles(snapshot.roles)
+        self.assertEqual(styles["anchor"], DEFAULT_STYLES["anchor"])
+        self.assertEqual(set(styles), set(DEFAULT_STYLES))
+        for case in cases["pivot_snapshots"]:
+            reference = unpack_msg(case["message"])
+            self.assertEqual(unpack_msg(reference.pack()), reference)
+            markers = pivot_markers(reference, styles)
+            self.assertEqual([m.role for m in markers], case["roles"])
+            for marker in markers:
+                self.assertEqual(marker.style, styles[marker.role])
+                self.assertEqual(marker.point, reference.point if marker.role == "pivot" else reference.anchor)
+        for message in cases["invalid_messages"]:
+            with self.assertRaises(ValueError):
+                unpack_msg(message)
+        for case in cases["bitmaps"] + [cases["custom_bitmap"]]:
+            resolved = styles if case is cases["custom_bitmap"] else DEFAULT_STYLES
+            bitmap = resolved[case["role"]].rasterize(case["ratio"])
+            self.assertEqual((bitmap.width, bitmap.height), (case["side"],) * 2)
+            self.assertEqual((bitmap.logical_width, bitmap.logical_height), (case["logical_side"],) * 2)
+            self.assertEqual(len(bitmap.pixels), 4 * bitmap.width * bitmap.height)
+            for x, y, rgba in case.get("samples", []):
+                index = 4 * (y * bitmap.width + x)
+                self.assertEqual(bitmap.pixels[index:index+4], bytes(rgba))
+        for ratio in cases["invalid_pivot_ratios"]:
+            with self.assertRaises(ValueError):
+                DEFAULT_STYLES["pivot"].rasterize(ratio)
+
+
 class SharedMessageFixturesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

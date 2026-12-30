@@ -10,6 +10,8 @@ C++ uses the synchronous `NavigationAdapter` contract documented in the [C++ sec
 This reference describes the current public session APIs. For a working starting
 point, use the [Integration walkthrough](/getting-started/walkthrough/).
 
+See [release compatibility](/reference/language-support/#versioning) before upgrading.
+
 An application adapter connects navigation operations to the application's API.
 It implements the SDK's callbacks for capturing a target, answering scene queries,
 applying poses and displaying pivots. The tables below give the names and result
@@ -124,28 +126,95 @@ gesture preserve its existing baseline and acknowledgement state.
 
 ## Camera adapter
 
-| Responsibility | Python | C# `INavigationAdapter` | TypeScript `NavigationAdapter<C>` |
+| Responsibility | Python | C# `NavigationAdapter` | TypeScript `NavigationAdapter<C>` |
 | --- | --- | --- | --- |
 | Capture original target | `capture_context()` | `CaptureContext()` | `captureContext()` |
 | Validate target | `is_current(context)` | `IsCurrent(context)` | `isCurrent(context)` |
 | Create query capture | `begin_query(context)` | `BeginQuery(context)` | `beginQuery(context)` |
 | Apply pose | `apply_camera(context, pose, navigation_state, pivot)` | `ApplyCamera(context, desired, state, pivot)` | `applyPose(context, pose, navigation, pivot)` |
-| Display/clear pivot | `show_pivot(context, point)` | `ShowPivot(context, point)` | `showPivot(context, point)` |
+| Display/clear camera feedback | `show_navigation_markers(context, target, markers)` | `ShowNavigationMarkers(context, target, markers)` | `showNavigationMarkers(context, target, markers)` |
+| Legacy pivot display (deprecated in 1.1) | `show_pivot(context, point)` | `ShowPivot(context, point)` | `showPivot(context, point)` |
 
 Callbacks may raise on an actual application error.
 
-Provide a no-op pivot callback if there is no renderer; Python and TypeScript
-also permit omitting it. The point is absent when clearing a pivot. Drawing failures must
-not be used to signal a failed camera write.
+Rendering is optional. Python clears a target with an empty tuple. The point-only callback receives an absent point. Drawing failures must not signal a failed
+camera write. See [Camera feedback](#camera-feedback) for callback precedence.
 
 `NavigationSession` passes current navigation feedback and the selected world-space
 pivot into the write. Camera orbit output can wait for its pivot; a free-camera
 write must not invent an orbit pivot.
 
+### Camera feedback
+
+Python camera and object adapters may each implement the following callback.
+The sync session invokes it on the host scheduler. The camera-only async session
+awaits the equivalent async method on its serialized worker.
+
+```python
+from openaxis.markers import NavigationMarker, NavigationTarget
+
+def show_navigation_markers(self, context, target: NavigationTarget,
+                            markers: tuple[NavigationMarker, ...]) -> None:
+    self.app.replace_navigation_markers(context, target, markers)
+```
+
+The tuple replaces all markers for that captured context and target (`"camera"`
+or `"object"`). Each immutable marker carries a role, a world point and a fully
+resolved style. An empty tuple clears that target. Visible markers refresh on a
+style change at rest. Connection, gesture or context retirement clears the old
+binding before delivering markers for its replacement. Pose methods continue to
+receive the primary pivot point. If the adapter has only `show_pivot`, it receives
+the existing point and clear callbacks. Select the renderer independently on each
+adapter. See [marker appearance and RGBA storage](/guide/navigation-markers/).
+
+A C# camera or object adapter opts in by implementing
+`OpenAxis.Navigation.INavigationMarkerRenderer` alongside its existing adapter
+interface. The session calls
+`void ShowNavigationMarkers(object context, NavigationTarget target, IReadOnlyList<NavigationMarker> markers)`
+on the host scheduler. Advertising the `navigation` capability lets the server
+supply styles. The session uses the standard styles until a valid snapshot arrives.
+Replace the list for that context and target, including when styles change at rest. An empty list clears that binding. Each marker
+supplies its `Role`, world-space `Point` and resolved `Style`. An adapter that
+implements only `ShowPivot` continues to receive the primary point and a null
+clear. Style and anchor changes alone leave that point-only presentation untouched.
+
+In C++, either adapter can publicly inherit `openaxis::NavigationMarkerRenderer`.
+The synchronous session calls
+`show_navigation_markers(const NavigationContext&, NavigationTarget, const std::vector<NavigationMarker>&)`
+on the host scheduler. Each marker has a `role`, world-space `point` and resolved
+`style`. Copy the vector if the renderer needs it after the call. Replace the
+markers for the captured context and target (`NavigationTarget::Camera` or
+`NavigationTarget::Object`). An empty vector clears that binding. Advertising
+`navigation` allows the server to supply styles and restyle visible markers at
+rest. Adapters implementing only `show_pivot` still receive the primary point
+and an absent point on clear. Anchor or style changes alone do not invoke it.
+
+TypeScript camera and object adapters use
+`showNavigationMarkers(context: C, target: NavigationTarget, markers: readonly NavigationMarker[])`.
+An empty array clears the target. The async session awaits this method for
+both targets. Read each marker's `role`, world `point`, and resolved `style`.
+Use `style.rasterize(pixelRatio)` for RGBA pixels or `style.tickLayers()` for
+the crosshair's colored rectangles in logical display pixels. Each layer is a
+`[color, rectangles]` pair. Each rectangle contains left, bottom, right and top
+coordinates relative to the projected center.
+
+When a TypeScript camera adapter omits the styled callback, the SDK tries
+`showCameraFeedback(context, feedback)` and then `showPivot`. The camera
+feedback value contains `point` and an optional `anchor`. An `undefined` value
+clears both. The async session awaits the same callback. Object adapters fall
+back to `showPivot`. Style-only changes refresh only the styled callback.
+
+Rendering is optional. The session uses the selected callback for updates and
+cleanup. A rendering exception does not trigger fallback. In 1.1 the point-only
+camera callback is deprecated and remains available for existing adapters.
+The point-only object callback remains supported.
+See [language support](/reference/language-support/) for port coverage.
+
 ## Query capture
 
-A query capture supplies scene facts for one query. `NavigationSession` creates
-it through the adapter and calls its resolver only for facts requested by the server.
+A query capture supplies scene facts through the adapter's resolver. For server
+queries, `NavigationSession` resolves only the requested facts. It also uses this
+path to capture [viewport bounds](#viewport-snapshots-and-changes) for notifications.
 
 | Operation | Python | C# `INavigationCapture` | TypeScript `NavigationCapture` |
 | --- | --- | --- | --- |
@@ -162,6 +231,109 @@ read of a different viewport. It seeds reconciliation once for the gesture.
 Later diagnostic queries must not reset that baseline. TypeScript's initial
 observation method is optional; Python/C# captures should return an unknown
 observation when they cannot supply one.
+
+### Viewport snapshots and changes
+
+The query resolver supports the optional `viewport.bounds` fact.
+Return a map containing `bounds` using the
+[wire definitions](/spec/#811-viewportbounds-client--server). The SDK adds
+gesture metadata to notifications. Use the existing unavailable sentinel when
+unsupported; `{ "bounds": null }` explicitly clears previously reported bounds.
+The server derives aspect ratio from width/height. Continue answering
+`viewport.aspect` whenever queried, including when bounds cannot be reported.
+
+#### Capture the drawing area
+
+Use a `ViewportSample` to retain the rectangle and optional window identity
+for a single query. It contains no live window objects. A change to the
+coordinate space, rectangle or window identity makes two samples unequal.
+Store the new sample before notifying the session. Return a fresh fact from
+the sample held by the query capture, even if the host has since changed views.
+
+| SDK | Build a client-relative sample | Return from the resolver | Compare |
+| --- | --- | --- | --- |
+| Python, `from openaxis import viewport` | `viewport.client_relative(viewport.Rect(0, 0, w, h))` | `sample.fact()` | `a == b` |
+| C#, `OpenAxis.Navigation` | `Viewport.ClientRelative(new ViewportRect(0, 0, w, h))` | `sample.Fact()` | `a == b` |
+| TypeScript, `import { viewport } from "@openaxis/sdk"` | `viewport.clientRelative({ x: 0, y: 0, width: w, height: h })` | `sample.fact()` | `a.equals(b)` |
+| C++, `<openaxis/viewport.hpp>` | `openaxis::viewport::client_relative({0, 0, w, h})` | `sample.fact()` | `a == b` |
+
+The examples assume the drawing area starts at the top-left of the client.
+Supply the actual offset for an embedded view. Pass a second argument for
+window identity, using `viewport.WindowRef(kind, id)` in Python,
+`new ViewportWindow(kind, id)` in C#, `{ kind, id }` in TypeScript or
+`openaxis::ViewportWindow{kind, id}` in C++. Native numeric IDs use canonical
+unsigned decimal strings. A driver may need this identity to locate the client.
+
+When the origin is known in desktop coordinates, use `desktop_relative`,
+`DesktopRelative` or `desktopRelative` with the same arguments. Preserve
+negative origins and fractional edges. To withdraw a previous report use
+`viewport.clear().fact()` (C# `Viewport.Clear().Fact()`, C++ `openaxis::viewport::clear().fact()`).
+
+#### Measure a native view
+
+Call the helper on the owning UI thread with a live local handle. Use the
+AppKit main thread on macOS. The host must guarantee the correct handle type
+and lifetime. An invalid pointer or stale XID can terminate the application.
+Pass zero for a missing handle. Missing, hidden, minimized or empty drawables
+yield a clear sample. Select the API for the drawing backend in use.
+
+| Native input | Python and C++ | C# | Result |
+| --- | --- | --- | --- |
+| Drawing HWND | `from_hwnd(hwnd)` | `FromHwnd(hwnd)` | Physical pixels relative to the root client, with root HWND. Restores the thread DPI context. |
+| NSView pointer | `from_nsview(view)` | `FromNSView(view)` | Desktop points measured from the primary screen's top left, with window number. |
+| NSWindow pointer | `from_nswindow(window)` | `FromNSWindow(window)` | Measures the content view. Use only when it fills the drawing area. |
+| Xlib Display pointer and window XID | `from_x11_window(display, xid)` | `FromX11Window(display, xid)` | X server pixels relative to the top-level client, with its XID. |
+
+An optional final rectangle selects a region in fractions of the drawable,
+measured from its top left. For example,
+`Viewport.FromHwnd(hwnd, new ViewportRect(0.5, 0, 0.5, 1))` selects the right
+half. Both dimensions must be positive and the region must fit in the unit
+square. Use the portable constructors for measurements already in native units.
+
+C++ declares the native functions for the build platform. The CMake target
+defines `OPENAXIS_HAS_X11` when Xlib is available on Linux. XWayland windows
+use the X11 path. For a native Wayland surface, report a known client-relative
+rectangle in surface logical units. Omit identity unless the host knows the
+mapped top-level's `wayland-ext-foreign-toplevel` identifier. Discard it on
+unmap. A surface pointer cannot establish a desktop origin. When placement is
+unknown, keep reporting aspect and clear any stale bounds.
+
+#### Notify the session
+
+A host implementing this fact can declare support when constructing its session.
+Use `reports_viewport_bounds=True` in Python, `reportsViewportBounds: true` in
+TypeScript or C#, or `NavigationOptions::reports_viewport_bounds = true` in C++.
+The session then sends an initial clear on every accepted connection that has no
+available viewport. By default, the session discovers support from the first
+returned viewport snapshot on each connection. When a bound context is lost,
+the session cancels the gesture and reports the replacement viewport or an idle clear.
+
+The native-change entry points take no arguments:
+
+| Python | C# | TypeScript | C++ |
+| --- | --- | --- | --- |
+| `viewport_changed()` | `ViewportChanged()` | `viewportChanged()` | `viewport_changed()` |
+
+Call the session method on its host thread/event loop after resize, layout,
+availability, active-view or window-position changes that affect the reported
+state. It schedules/coalesces a fresh capture through the existing context/query-capture
+path, resolving only `viewport.bounds`.
+It does not await native work; async sessions perform that work on their worker.
+Idle captures report placement without authorizing navigation. Active captures
+use the gesture's bound context; replacing it follows existing cancellation rules.
+
+The session captures once after connection acceptance, then on notifications or
+server queries. There is no periodic capture. Integrations must notify it when
+the viewport becomes unavailable, including on context invalidation; no current
+context clears the reported viewport. If a capture fails after reporting was
+supported, clear the state rather than retaining geometry known to be uncertain.
+The next notification or query can report it again.
+
+The SDK discards superseded pending viewport notifications and omits superseded
+viewport facts from delayed query responses. Reconnect retires old captures.
+Geometry and window identity must describe the same snapshot.
+Native window-reference acquisition stays in
+integration/platform adapters; the portable SDK does not invoke compositor commands.
 
 ### Query results and completion
 
@@ -191,7 +363,9 @@ does not require an available camera context.
 - Python uses the same capture/validation/query shape, with `apply_object(...)`
   and `initial_object_observation()` instead of their camera equivalents.
 - C# uses `INavigationObjectAdapter` and `INavigationObjectCapture`, with
-  `ApplyObject(...)` and `InitialObjectObservation()`.
+  `ApplyObject(...)` and `InitialObjectObservation()`. Implement
+  `INavigationMarkerRenderer` on the object adapter to receive the pivot and
+  distinct anchor for its captured edit operation.
 - TypeScript uses `NavigationObjectAdapter<O>` with `applyPose(...)` and
   `initialObservation()`. Its context type can differ from the camera context.
 
@@ -325,7 +499,9 @@ need their own timeouts; retiring a gesture cannot undo a remote write already i
 
 ## C++ host contract
 
-Include `<openaxis/navigation.hpp>` and construct `NavigationSession(client, adapter)`.
+Include `<openaxis/navigation.hpp>`, set `options.scheduler` to the native
+scheduler and construct `NavigationSession(client, adapter, collector, options)`.
+Pass `nullptr` for `collector` when diagnostics are disabled.
 The session attaches itself as the client's exclusive navigation listener. The client
 and adapters must outlive the session. All public calls and callbacks run on one application
 thread. Reentrant context replacement invalidates old work; nested poses queue until callbacks return.
@@ -336,7 +512,8 @@ thread. Reentrant context replacement invalidates old work; nested poses queue u
 | `is_current(context)` | Validate the original handles and generation. Never substitute the currently active target. |
 | `begin_query(context)` | Return a `std::unique_ptr<NavigationCapture>` for this query's facts and initial observation. |
 | `apply_pose(context, pose, state, pivot)` | Return `WriteResult` with success and optional realized pose. |
-| `show_pivot(context, optional<Vec3>)` | Optional marker presentation; an absent point clears the marker on the captured target. |
+| `NavigationMarkerRenderer::show_navigation_markers(context, target, markers)` | Replace all markers for the captured context and target. An empty vector clears that binding. |
+| `show_pivot(context, std::optional<Vec3>)` | Point-only fallback. An absent point clears the marker. |
 
 `apply_pose` receives `const NavigationPose&`, including `gesture_id`, `seq`
 and optional `applied_delta_id` alongside the pose values. `WriteResult::realized`
@@ -372,6 +549,15 @@ while native resources exist. Destruction calls `close()`; adapters and their
 native resources must still be usable. A scheduler is required and must outlive its
 client/session. A host with an update loop can implement `Scheduler` by queuing
 callbacks and draining due work on that thread, including while unfocused.
+
+Connection heartbeats, timeouts and retries also use this scheduler. Continue
+servicing it inside native modal dialogs; an idle-only queue can stop delivering
+there even while the socket thread remains alive. Use native wakeups or a timer
+that operates in the modal loop, and drain only SDK-owned work on the same host
+thread. Gate viewport navigation separately while a dialog owns input. Late
+callbacks execute once when service resumes, without replaying missed timer
+intervals; callbacks must not execute before their deadline. A fully blocked
+host thread cannot service callbacks.
 
 The explicit `NavigationSession(adapter, sender)` constructor is available for
 standalone coordinator tests. Its sender accepts `const Value&` and returns send

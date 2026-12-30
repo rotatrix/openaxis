@@ -5,6 +5,7 @@
     <!-- Support newer SDK-only installs, including the repository's mise .NET 9. -->
     <RollForward>Major</RollForward>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>

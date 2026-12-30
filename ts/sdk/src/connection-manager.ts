@@ -1,3 +1,4 @@
+import { ConnectionRetiredError } from "./connection-retired.js";
 import { emitDiagnosticLog } from "./logging.js";
 import { ConnectionState, type OpenAxisClient } from "./client.js";
 import { formatEvent, type DiagnosticLevel } from "./diagnostics.js";
@@ -30,6 +31,7 @@ export interface OpenAxisConnectionManagerOptions {
 /** Owns one client's connection operations; keep its NavigationSession attached. */
 export class OpenAxisConnectionManager {
   private task?: Promise<void>;
+  private retire?: (error: ConnectionRetiredError) => void;
   private outageLogged = false;
   private controller?: AbortController;
   private currentState: ConnectionManagerState = "stopped";
@@ -71,7 +73,13 @@ export class OpenAxisConnectionManager {
   }
 
   async refreshMetadata(): Promise<void> {
-    if (this.state === "ready") await this.announce();
+    if (this.state !== "ready") return;
+    const retire = this.retire;
+    try { await this.announce() }
+    catch (error) {
+      if (!(error instanceof ConnectionRetiredError)) throw error;
+      retire?.(error);
+    }
   }
 
   private announce(): Promise<void> {
@@ -109,6 +117,10 @@ export class OpenAxisConnectionManager {
     let delay = this.retry.initialDelayMs;
     while (!signal.aborted) {
       let error: unknown;
+      const lifetime = new AbortController();
+      const finish = () => lifetime.abort();
+      signal.addEventListener("abort", finish, { once: true });
+      this.retire = caught => { error = caught; finish() };
       this.notify("connecting");
       const startup = new AbortController();
       const cancel = () => startup.abort();
@@ -126,11 +138,14 @@ export class OpenAxisConnectionManager {
         clearTimeout(timer);
         this.notify("ready");
         delay = this.retry.initialDelayMs;
-        await this.waitForClose(signal);
+        if (signal.aborted) finish();
+        await this.waitForClose(lifetime.signal);
       } catch (caught) { error = caught }
       finally {
         clearTimeout(timer);
         signal.removeEventListener("abort", cancel);
+        signal.removeEventListener("abort", finish);
+        this.retire = undefined;
         await this.client.disconnect();
       }
       if (signal.aborted) break;

@@ -53,6 +53,34 @@ inline std::int64_t integer(const Value &v) {
         throw std::invalid_argument("expected integer from 0 through 9007199254740991");
     return v.get<std::int64_t>();
 }
+inline Value viewport_bounds_value(const Value &value) {
+    const auto &raw = value.at("bounds");
+    if (raw.is_null()) return {{"bounds", nullptr}};
+    const auto &rect = raw.at("rect");
+    auto text = [](const Value &v) {
+        if (!v.is_string() || v.get<std::string>().find_first_not_of(" \t\r\n") == std::string::npos)
+            throw std::invalid_argument("expected non-empty viewport string");
+        return v;
+    };
+    auto number = [](const Value &v, bool positive) {
+        if (!v.is_number() || !std::isfinite(v.get<double>()) || (positive && v.get<double>() <= 0))
+            throw std::invalid_argument("invalid viewport rectangle");
+        return v.get<double>();
+    };
+    Value bounds = {{"coordinate_space", text(raw.at("coordinate_space"))},
+        {"rect", {{"x", number(rect.at("x"), false)}, {"y", number(rect.at("y"), false)},
+                  {"width", number(rect.at("width"), true)}, {"height", number(rect.at("height"), true)}}}};
+    if (raw.contains("window")) {
+        const auto &window = raw.at("window");
+        bounds["window"] = {{"kind", text(window.at("kind"))}, {"id", text(window.at("id"))}};
+        const auto kind = window.at("kind").get<std::string>(), id = window.at("id").get<std::string>();
+        const std::string maximum = kind == "win32-hwnd" ? "18446744073709551615" : kind == "x11-xid" || kind == "macos-window-number" ? "4294967295" : "";
+        if (!maximum.empty() && (id[0] == '0' || id.find_first_not_of("0123456789") != std::string::npos || id.size() > maximum.size() || (id.size() == maximum.size() && id > maximum)))
+            throw std::invalid_argument("window.id must be a canonical unsigned decimal native window ID");
+    }
+    return {{"bounds", bounds}};
+}
+
 inline void validate_message(const Value &m, bool incoming = false) {
     if (!m.is_object() || !m.contains("type") || !m["type"].is_string())
         throw std::invalid_argument("expected message map/type");
@@ -90,6 +118,11 @@ inline void validate_message(const Value &m, bool incoming = false) {
                 throw std::invalid_argument("object scale");
             positive(m["ortho_extent_scale"]);
         }
+    } else if (type == "navigation.marker_styles") {
+        if (!m.at("roles").is_object()) throw std::invalid_argument("Expected marker roles map");
+    } else if (type == "viewport.bounds") {
+        viewport_bounds_value(m);
+        if (m.contains("gesture_id")) integer(m["gesture_id"]);
     } else if (type == "motion_start" || type == "motion_end" || type == "motion_cancel" ||
                type == "navigation.state" || type == "camera.pivot" || type == "object.pivot") {
         integer(m.at("gesture_id"));
@@ -97,6 +130,8 @@ inline void validate_message(const Value &m, bool incoming = false) {
             throw std::invalid_argument("invalid cancellation reason");
         if (type == "camera.pivot" || type == "object.pivot")
             vector_from(m.at("point"));
+        if ((type == "camera.pivot" || type == "object.pivot") && m.contains("anchor") && !m["anchor"].is_null())
+            vector_from(m["anchor"]);
         if (type == "navigation.state") {
             if (!m.contains("camera") && !m.contains("object"))
                 throw std::invalid_argument("empty navigation state");
@@ -205,6 +240,7 @@ inline void validate_message(const Value &m, bool incoming = false) {
 }
 // markerPosition is local renderer metadata. Marker-only picks are tested misses.
 inline Value wire_fact_value(const std::string &name, Value value) {
+    if (name == "viewport.bounds" && !value.is_null()) return viewport_bounds_value(value);
     if ((name == "pick.cursor" || name == "pick.viewport_center" || name == "pick.cursor.selection" || name == "pick.viewport_center.selection") && value.is_object()) {
         value.erase("markerPosition");
         if (!value.contains("point") || value["point"].is_null()) return nullptr;

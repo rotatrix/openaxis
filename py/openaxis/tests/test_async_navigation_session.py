@@ -68,6 +68,107 @@ class Adapter:
 
 
 class AsyncSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_renderer_keeps_unchanged_point_suppression(self):
+        seen = []
+        async def pivot(context, point): seen.append(point)
+        self.adapter.show_pivot = pivot
+        for anchor in ((1, 2, 3), (4, 5, 6), None):
+            self.session.on_camera_pivot(CameraPivot(gesture_id=7, point=(0, 0, 0), anchor=anchor))
+            await self.idle()
+        self.assertEqual(seen, [(0, 0, 0)])
+        self.session.on_motion_end(7)
+        await self.idle()
+        self.assertEqual(seen, [(0, 0, 0), None])
+
+    async def test_style_refresh_waiting_on_context_retires_at_reconnect(self):
+        from dataclasses import asdict
+        from openaxis.markers import DEFAULT_STYLES
+        from openaxis.types import NavigationMarkerStyles
+        seen = []
+        async def draw(context, target, markers):
+            seen.append((target, markers))
+        self.adapter.show_navigation_markers = draw
+        self.session.on_camera_pivot(CameraPivot(7, (1,2,3), (2,3,4)))
+        await self.idle()
+        custom = NavigationMarkerStyles({"anchor": dict(asdict(DEFAULT_STYLES["anchor"]), outer_radius_px=12)})
+        self.session.on_navigation_marker_styles(custom)
+        await self.idle()
+        self.assertEqual(seen[-1][1][1].style.outer_radius_px, 12)
+        self.session.on_navigation_marker_styles(NavigationMarkerStyles())
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.adapter.is_current
+        async def validate(context):
+            entered.set()
+            await release.wait()
+            return await original(context)
+        self.adapter.is_current = validate
+        await entered.wait()
+        self.client._set_state(ConnectionState.DISCONNECTED)
+        self.client._set_state(ConnectionState.CONNECTED)
+        self.session.on_motion_start(7)
+        self.query(7)
+        self.session.on_camera_pivot(CameraPivot(7, (4,5,6), (4,5,6)))
+        release.set()
+        await self.idle()
+        self.assertEqual([len(markers) for _,markers in seen], [2,2,0,1])
+        self.assertEqual(seen[-1][1][0].point, (4,5,6))
+
+    async def test_superseded_awaited_viewport_capture(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = 0
+        async def resolve(name):
+            nonlocal calls
+            calls += 1
+            width = calls * 800
+            if calls == 1:
+                started.set()
+                await release.wait()
+            return {"bounds": {"coordinate_space": "client-relative", "rect": {"x": 0, "y": 20, "width": width, "height": 600}}}
+        self.adapter.resolve = resolve
+        self.session.viewport_changed()
+        await started.wait()
+        self.session.viewport_changed()
+        release.set()
+        await self.idle()
+        updates = [m for m in self.socket.messages if m["type"] == "viewport.bounds"]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["bounds"]["rect"]["width"], 1600)
+        self.assertEqual(updates[0]["gesture_id"], 7)
+
+    async def test_feedback_anchor_only_changes_and_cleanup(self):
+        seen, legacy = [], []
+        async def feedback(context, target, markers): seen.append(markers)
+        async def pivot(context, value): legacy.append(value)
+        self.adapter.show_navigation_markers, self.adapter.show_pivot = feedback, pivot
+        for anchor in ((1, 2, 3), (4, 5, 6), None):
+            self.session.on_camera_pivot(CameraPivot(gesture_id=7, point=(0, 0, 0), anchor=anchor))
+            await self.idle()
+        self.assertEqual([m[1].point if len(m) == 2 else None for m in seen], [(1, 2, 3), (4, 5, 6), None])
+        self.assertEqual(legacy, [])
+        self.session.on_motion_end(7)
+        await self.idle()
+        self.assertEqual(seen[-1], ())
+
+    async def test_gesture_replacement_during_viewport_capture_retries_without_old_scope(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = 0
+        async def resolve(name):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                await release.wait()
+            return {"bounds": {"coordinate_space": "client-relative", "rect": {"x": 0, "y": 0, "width": 800, "height": 600}}}
+        self.adapter.resolve = resolve
+        self.session.viewport_changed()
+        await started.wait()
+        self.session.on_motion_start(8)
+        release.set()
+        await self.idle()
+        updates = [m for m in self.socket.messages if m["type"] == "viewport.bounds"]
+        self.assertEqual(len(updates), 1)
+        self.assertNotIn("gesture_id", updates[0])
+
     async def asyncSetUp(self):
         self.client = OpenAxisClient(client_name="test")
         self.socket = Socket()

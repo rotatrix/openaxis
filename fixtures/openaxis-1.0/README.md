@@ -1,4 +1,4 @@
-# OpenAxis 1.0 language-neutral fixtures
+# Language-neutral fixtures for the `openaxis/1.0` wire identifier
 
 The message and geometry JSON files define protocol behavior shared by every OpenAxis SDK. They
 contain semantic values rather than encoded MessagePack bytes: map ordering and
@@ -9,7 +9,7 @@ wire contract.
 
 `messages.json` has three groups:
 
-- `valid_messages` must parse as a known 1.0 message and repack to a
+- `valid_messages` must parse as a known protocol message and repack to a
   semantically equivalent value.
 - `invalid_messages` must be rejected by the known-message parser.
 - `unknown_messages` must not acquire standard SDK behavior. An SDK may ignore

@@ -71,6 +71,40 @@ the corresponding evidence in the diagnostic presentation. For example, Onshape 
 and 2D markers because its integration has no transient 3D overlay. A limitation
 must not silently turn a missing visual into an unavailable fact.
 
+## Hierarchy labels
+
+All four SDKs label each usable `bounds_path` entry with its
+zero-based wire index. A skipped entry leaves a gap in the numbering. The path
+starts with the most specific available box and continues through enclosing ancestors.
+Equal-sized ancestors can have different indexes. These labels describe supplied
+candidates, not a server-selected level.
+
+When a path is present, identical world-space boxes are drawn once with combined
+labels. For example, `1 · pick bounds` identifies a path entry matching the legacy
+object/body bounds, and `3 · model` also matches `model.bounds`. Repeated ancestor
+boxes retain every index. A different box remains separate even if it nearly
+coincides. Different paths in the same query qualify indexes with the pick name,
+such as `pick.cursor[0]`; identical paths share labels.
+
+TypeScript's `boxLabelPositions(boxes, project, size)` and Python's
+`box_label_positions(boxes, project, size)` place labels beside visible corners
+and separate overlapping labels. Supply a projection into the viewport's
+top-left pixel space and its width and height in the same units. Reproject on
+camera changes. In TypeScript each result contains `box`, `x`, and `y`.
+In C#, call `presentation.BoxLabelPositions(project, width, height)`. The projection
+returns a nullable `(double X, double Y)`. For each returned `(Box, X, Y)`, draw
+`Box.Label` in `Box.Tone` at those coordinates. The outlines are already in
+`presentation.Segments`.
+
+In C++, call `openaxis::box_label_positions(frame.boxes, project, width, height)`.
+The projection returns `std::optional<std::array<double, 2>>` in top-left
+viewport pixels. For each returned `DiagnosticBoxLabel`, read the label and tone
+from `frame.boxes[result.box]` and draw the text at `result.x`, `result.y`.
+The wireframe edges are already in `frame.segments`.
+
+Missing or empty paths retain the existing unnumbered diagnostics.
+See [language support](/reference/language-support/) for current coverage.
+
 ## Acceptance check
 
 Using a known scene, compare cursor and viewport-center samples, hit bounds and
@@ -80,4 +114,4 @@ turn diagnostics off: no stale graphics should remain. These native visual check
 complement the SDK tests of presentation data.
 
 The normal camera/object pivot is a separate visual from diagnostic crosshairs.
-Follow [pivot marker appearance](/recommendations/pivot-appearance/#pivot-marker-appearance).
+Follow [pivot marker appearance](/guide/navigation-markers/#pivot-marker-appearance).

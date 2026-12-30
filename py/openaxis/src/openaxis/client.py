@@ -1,18 +1,22 @@
-"""Async OpenAxis 1.0 WebSocket client."""
+"""Async WebSocket client for the OpenAxis protocol."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
+import json
 import os
 import time
+import traceback
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 
 import msgpack
 import websockets
 from websockets.asyncio.client import ClientConnection
 
+from ._connection_retired import ConnectionRetiredError
 from .navigation import NavigationQuery
 from ._version import __version__
 from . import _verify
@@ -28,6 +32,7 @@ from .types import (
     Buttons,
     CameraDelta,
     CameraPivot,
+    NavigationMarkerStyles,
     CameraPose,
     Capabilities,
     ConnectionState,
@@ -84,8 +89,12 @@ class CallbackHandler(logging.Handler):
         self._callback = callback
 
     def emit(self, record: logging.LogRecord) -> None:
-        with contextlib.suppress(Exception):
+        try:
             self._callback(self.format(record))
+        except Exception:
+            # Do not recursively send this failure through the same handler.
+            with contextlib.suppress(Exception):
+                traceback.print_exc()
 
 
 def add_log_callback(
@@ -128,6 +137,9 @@ class OpenAxisListener:
     def on_camera_pose(self, pose: CameraPose) -> None:
         pass
 
+    def on_navigation_marker_styles(self, styles: NavigationMarkerStyles) -> None:
+        pass
+
     def on_camera_pivot(self, pivot: CameraPivot) -> None:
         pass
 
@@ -166,7 +178,7 @@ class OpenAxisListener:
 
 
 class OpenAxisClient:
-    """Async WebSocket client for OpenAxis 1.0.
+    """Async WebSocket client for the OpenAxis protocol.
 
     The SDK owns framing, liveness, request correlation, and typed streaming
     messages. Application APIs may be thread-bound, so incoming requests are
@@ -199,6 +211,8 @@ class OpenAxisClient:
         self._next_request_id = 0
         self._pending_requests: dict[int, asyncio.Future[Response]] = {}
         self._disconnected = asyncio.Event()
+        self._navigation_advertised = False
+        self._marker_styles = NavigationMarkerStyles()
         self._disconnected.set()
         self._last_verification_failure = None
         self._verification_deadline: float | None = None
@@ -228,13 +242,19 @@ class OpenAxisClient:
         ws = self._ws
 
         async def send(msg: Msg):
+            payload = msgpack.packb(msg.pack(), use_bin_type=True)
             async with self._send_lock:
-                if self._verification_expired() or self._state == ConnectionState.CONNECTING:
-                    raise RuntimeError("OpenAxis verification is not ready")
-                if ws is None or self._ws is not ws:
-                    raise RuntimeError("Navigation connection was retired")
-                await ws.send(msgpack.packb(msg.pack(), use_bin_type=True))
+                if ws is None or self._ws is not ws or self._state != ConnectionState.CONNECTED:
+                    raise ConnectionRetiredError("Navigation connection was retired")
+                if self._verification_expired():
+                    raise ConnectionRetiredError("OpenAxis verification expired")
+                try:
+                    await ws.send(payload)
+                except (websockets.ConnectionClosed, OSError) as error:
+                    raise ConnectionRetiredError("Navigation connection was retired") from error
                 self._last_send = time.monotonic()
+                if isinstance(msg, Capabilities) and self._ws is ws:
+                    self._capabilities_sent(msg.capabilities)
         return send
 
     @property
@@ -247,9 +267,11 @@ class OpenAxisClient:
             raise RuntimeError(f"Cannot connect from state {self._state.value}")
         self._set_state(ConnectionState.CONNECTING)
         try:
+            hello = Hello(proto=PROTO_VERSION, client_name=self._client_name, target=self._target,
+                          client_version=self._client_version, sdk=SdkInfo("openaxis-python", __version__)).pack()
+            logger.info("OpenAxis client metadata: %s", json.dumps(hello))
             self._ws = await websockets.connect(self._url, ping_interval=None)
-            await self._send(Hello(proto=PROTO_VERSION, client_name=self._client_name, target=self._target,
-                                   client_version=self._client_version, sdk=SdkInfo("openaxis-python", __version__)).pack())
+            await self._send(hello)
             raw = await self._ws.recv()
             if not isinstance(raw, bytes):
                 raise RuntimeError("Expected binary frame for hello_ack")
@@ -312,6 +334,23 @@ class OpenAxisClient:
     async def send_focus(self, focused: bool) -> None:
         """Report whether the application controlled by this connection has focus."""
         await self._send(Focus(focused=focused).pack())
+
+    def _capabilities_sent(self, capabilities):
+        enabled = "navigation" in capabilities
+        withdrawn = self._navigation_advertised and not enabled
+        self._navigation_advertised = enabled
+        if withdrawn:
+            self._publish_marker_styles(NavigationMarkerStyles())
+
+    def _publish_marker_styles(self, snapshot):
+        self._marker_styles = deepcopy(snapshot)
+        listener = self._navigation_listener or self._listener
+        callback = getattr(listener, "on_navigation_marker_styles", None)
+        if callback is not None:
+            try:
+                callback(snapshot)
+            except Exception:
+                logger.exception("OpenAxis marker style listener failed")
 
     async def send_capabilities(self, capabilities: list[str]) -> None:
         await self._send(Capabilities(capabilities=_strings(capabilities, "capabilities.capabilities")).pack())
@@ -454,6 +493,8 @@ class OpenAxisClient:
         async with self._send_lock:
             await ws.send(msgpack.packb(msg, use_bin_type=True))
             self._last_send = time.monotonic()
+            if msg["type"] == "capabilities" and self._ws is ws:
+                self._capabilities_sent(msg["capabilities"])
 
     async def _heartbeat_loop(self) -> None:
         try:
@@ -471,7 +512,7 @@ class OpenAxisClient:
         try:
             async for message in self._ws:  # type: ignore[union-attr]
                 if isinstance(message, bytes):
-                    self._handle_message(message)
+                    await self._handle_message(message)
         except (websockets.ConnectionClosed, asyncio.CancelledError):
             pass
         finally:
@@ -490,7 +531,7 @@ class OpenAxisClient:
             raise ValueError("OpenAxis message must contain a string type")
         return unpack_msg(value) or value
 
-    def _handle_message(self, data: bytes) -> None:
+    async def _handle_message(self, data: bytes) -> None:
         try:
             value = msgpack.unpackb(data, raw=False)
             try:
@@ -507,6 +548,13 @@ class OpenAxisClient:
                         Response(id=request_id, error=RpcError("bad_request", detail))))
                     return
                 raise
+            if isinstance(message, NavigationMarkerStyles) and self._send_lock.locked():
+                # A peer can reply before the capability send finishes draining.
+                # Dispatch in receive order once its success and capability are known.
+                socket = self._ws
+                async with self._send_lock:
+                    if self._ws is not socket:
+                        return
             self._dispatch_message(message)
         except Exception:
             logger.exception("Error handling OpenAxis message")
@@ -565,6 +613,9 @@ class OpenAxisClient:
             navigation.on_navigation_state(msg)
         elif isinstance(msg, CameraPose):
             navigation.on_camera_pose(msg)
+        elif isinstance(msg, NavigationMarkerStyles):
+            if self._navigation_advertised:
+                self._publish_marker_styles(msg)
         elif isinstance(msg, CameraPivot):
             navigation.on_camera_pivot(msg)
         elif isinstance(msg, ObjectPose):
@@ -616,6 +667,8 @@ class OpenAxisClient:
 
     def _set_state(self, state: ConnectionState) -> None:
         self._state = state
+        self._navigation_advertised = False
+        self._marker_styles = NavigationMarkerStyles()
         if state == ConnectionState.CONNECTING:
             self._disconnected.clear()
         elif state == ConnectionState.DISCONNECTED:

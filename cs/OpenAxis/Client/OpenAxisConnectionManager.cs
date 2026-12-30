@@ -45,6 +45,7 @@ namespace OpenAxis.Client
         private readonly Random _random = new Random();
         private CancellationTokenSource? _stop;
         private Task? _task;
+        private volatile TaskCompletionSource<Exception>? _retired;
         private bool _stopRequested;
         private volatile ConnectionManagerState _lifecycleState;
         private bool _outageLogged;
@@ -116,7 +117,13 @@ namespace OpenAxis.Client
             await task.ConfigureAwait(false);
         }
 
-        public Task RefreshMetadataAsync() => State == ConnectionManagerState.Ready ? AnnounceAsync() : Task.CompletedTask;
+        public async Task RefreshMetadataAsync()
+        {
+            var retired = _retired;
+            if (State != ConnectionManagerState.Ready) return;
+            try { await AnnounceAsync().ConfigureAwait(false); }
+            catch (ConnectionRetiredException ex) { retired?.TrySetResult(ex); }
+        }
 
         private async Task AnnounceAsync(CancellationToken cancellationToken = default)
         {
@@ -146,6 +153,8 @@ namespace OpenAxis.Client
                 while (!stop.IsCancellationRequested)
                 {
                     Exception? error = null;
+                    var retired = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _retired = retired;
                     Notify(ConnectionManagerState.Connecting);
                     try
                     {
@@ -160,11 +169,14 @@ namespace OpenAxis.Client
                         if (_state() != ConnectionState.Connected) throw new InvalidOperationException("Connection lost during startup");
                         Notify(ConnectionManagerState.Ready);
                         delay = _initial;
-                        await Interruptible(_waitDisconnected(), stop).ConfigureAwait(false);
+                        var closed = _waitDisconnected();
+                        await Interruptible(Task.WhenAny(closed, retired.Task), stop).ConfigureAwait(false);
+                        if (retired.Task.IsCompleted) throw await retired.Task.ConfigureAwait(false);
+                        await closed.ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
                     catch (Exception ex) { error = ex; }
-                    finally { await _disconnect().ConfigureAwait(false); }
+                    finally { _retired = null; await _disconnect().ConfigureAwait(false); }
                     if (stop.IsCancellationRequested) break;
                     var actual = TimeSpan.FromMilliseconds(Math.Min(_maximum, delay * (1 + (2 * _random.NextDouble() - 1) * _jitter)));
                     Notify(ConnectionManagerState.Retrying, error, actual);

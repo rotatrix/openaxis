@@ -354,6 +354,99 @@ void NavigationDiagnostics::consume(const std::string &e, const Value &v) {
     if (options_.enabled)
         touch();
 }
+std::vector<DiagnosticBox> NavigationDiagnostics::hierarchy_boxes(const Query &query) {
+    using Key = std::array<double, 6>;
+    auto key = [](const std::array<Vec3, 2> &b) -> Key {
+        return {b[0].x,b[0].y,b[0].z,b[1].x,b[1].y,b[1].z};
+    };
+    using Path = std::vector<std::pair<std::size_t, Key>>;
+    std::vector<std::pair<std::string, Path>> paths;
+    for (const auto &name : query.order) {
+        const auto &value = query.facts.at(name).value;
+        if (name.rfind("pick.", 0) || !value.contains("bounds_path") || !value["bounds_path"].is_array()) continue;
+        Path path;
+        const auto &entries = value["bounds_path"];
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (!entries[i].contains("bounds")) continue;
+            if (auto b = bounds(entries[i]["bounds"])) path.emplace_back(i, key(*b));
+        }
+        if (!path.empty()) paths.emplace_back(name, std::move(path));
+    }
+    if (paths.empty()) return {};
+    const bool qualify = std::any_of(paths.begin(), paths.end(), [&](const auto &p) {
+        return p.second != paths.front().second;
+    });
+    std::vector<DiagnosticBox> boxes;
+    std::map<Key, std::size_t> indexes;
+    std::vector<std::vector<std::string>> labels;
+    auto add = [&](Key b, std::string label, std::string color, bool named = false) {
+        auto [it, inserted] = indexes.emplace(b, boxes.size());
+        if (inserted) {
+            boxes.push_back({{b[0],b[1],b[2]}, {b[3],b[4],b[5]}, {}, color});
+            labels.emplace_back();
+        }
+        auto &box = boxes[it->second];
+        auto &names = labels[it->second];
+        if (std::find(names.begin(), names.end(), label) == names.end()) {
+            if (!names.empty()) box.label += " \xc2\xb7 ";
+            box.label += label;
+            names.push_back(std::move(label));
+        }
+        if (named) box.tone = std::move(color);
+    };
+    for (const auto &[name, path] : paths) for (const auto &[i, b] : path) {
+        std::string label = std::to_string(i);
+        if (qualify) label = name + "[" + label + "]";
+        add(b, label, tone(name));
+    }
+    for (const auto &name : query.order) {
+        const auto &value = query.facts.at(name).value;
+        if (!value.contains("bounds")) continue;
+        if (auto b = bounds(value["bounds"]))
+            add(key(*b), qualify ? name + " bounds" : name.rfind("pick.", 0) == 0 ? "pick bounds" : name, tone(name));
+    }
+    for (const auto &name : query.order) {
+        if (auto b = bounds(query.facts.at(name).value)) {
+            auto label = name;
+            if (label.size() >= 7 && label.compare(label.size()-7, 7, ".bounds") == 0) label.resize(label.size()-7);
+            add(key(*b), label, tone(name), true);
+        }
+    }
+    return boxes;
+}
+std::vector<DiagnosticBoxLabel> box_label_positions(const std::vector<DiagnosticBox> &boxes,
+                                                    const ProjectPoint &project, double width, double height) {
+    using Pixel = std::array<double, 2>;
+    std::vector<DiagnosticBoxLabel> placed;
+    auto visible = [&](const std::optional<Pixel> &p) {
+        return p && (*p)[0] >= 0 && (*p)[1] >= 0 && (*p)[0] < width && (*p)[1] < height;
+    };
+    auto label_width = [&](std::size_t i) {
+        return 8. * std::count_if(boxes[i].label.begin(), boxes[i].label.end(),
+            [](unsigned char c) { return (c & 0xc0) != 0x80; });
+    };
+    for (std::size_t i = 0; i < boxes.size(); ++i) {
+        const auto &box = boxes[i];
+        std::optional<Pixel> pixel;
+        for (double x : {box.minimum.x, box.maximum.x}) for (double y : {box.minimum.y, box.maximum.y})
+            for (double z : {box.minimum.z, box.maximum.z}) {
+                auto p = project({x,y,z});
+                if (visible(p) && (!pixel || (*p)[1] > (*pixel)[1] ||
+                    ((*p)[1] == (*pixel)[1] && (*p)[0] > (*pixel)[0]))) pixel = p;
+            }
+        if (!pixel) pixel = project(box.minimum*.5 + box.maximum*.5);
+        if (!visible(pixel)) continue;
+        const double w = label_width(i), x = std::max(4., std::min((*pixel)[0]+6, width-w-4));
+        double y = std::max(16., std::min((*pixel)[1]+14, height-4));
+        auto overlaps = [&](const DiagnosticBoxLabel &p) {
+            return x < p.x+label_width(p.box) && p.x < x+w && std::abs(y-p.y) < 15;
+        };
+        while (y >= 31 && std::any_of(placed.begin(), placed.end(), overlaps)) y -= 15;
+        placed.push_back({i,x,y});
+    }
+    return placed;
+}
+
 DiagnosticPresentation NavigationDiagnostics::presentation() const {
     DiagnosticPresentation f;
     f.revision = revision_;
@@ -413,6 +506,7 @@ DiagnosticPresentation NavigationDiagnostics::presentation() const {
                     if (!(i & bit))
                         seg(c[i], c[i | bit], t, 1, .35);
         };
+        f.boxes = hierarchy_boxes(q);
         for (const auto &name : q.order) {
             const auto &v = q.facts.at(name).value;
             auto color = tone(name);
@@ -451,18 +545,19 @@ DiagnosticPresentation NavigationDiagnostics::presentation() const {
                     seg(*o, *o + nn * scale, "target");
                 }
             }
-            if (auto b = bounds(v))
-                box(*b, color);
+            if (f.boxes.empty())
+                if (auto b = bounds(v)) box(*b, color);
             auto p = name == "camera.view_target" || name == "scene.cursor" ? point(v)
                      : v.is_object() ? point(v.value("point", Value{}))
                                      : std::nullopt;
             if (p)
                 for (auto axis : {Vec3{1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, 0, 1}})
                     seg(*p - axis * (scale * .08), *p + axis * (scale * .08), color, 1, .35);
-            if (v.is_object())
+            if (f.boxes.empty() && v.is_object())
                 if (auto b = bounds(v.value("bounds", Value{})))
                     box(*b, color);
         }
+        for (const auto &entry : f.boxes) box({entry.minimum, entry.maximum}, entry.tone);
         for (const auto &name : q.pick_order) {
             const auto &p = q.picks.at(name);
             auto color = tone(name);

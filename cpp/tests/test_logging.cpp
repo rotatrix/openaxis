@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
           assert(expected == actual);
         }
         { auto r = f["rotation"];
-          auto header_bytes = Log::format_record("info", std::string("OpenAxis SDK ") + openaxis::sdk_version + " (C++); client=boundary; client_version=unknown").size();
+          auto header_bytes = Log::format_record("info", std::string("OpenAxis SDK ") + openaxis::sdk_version + " (C++); client=boundary").size();
           Log boundary("boundary", root, r["max_bytes"].get<std::size_t>() + header_bytes);
           for (int i=0; i<r["writes_before_rotation"].get<int>(); ++i) boundary.write("info", r["message"].get<std::string>());
           assert(fs::file_size(boundary.path()) == r["max_bytes"].get<std::size_t>() + header_bytes);

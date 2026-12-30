@@ -123,7 +123,7 @@ class DiagnosticLog {
 #endif
         return Path(root) / "Rotatrix" / "logs";
     }
-    explicit DiagnosticLog(const std::string &client, Path directory = {}, std::uintmax_t max_bytes = 5*1024*1024, std::size_t keep = 10, const std::string &client_version = "unknown")
+    explicit DiagnosticLog(const std::string &client, Path directory = {}, std::uintmax_t max_bytes = 5*1024*1024, std::size_t keep = 10, const std::string &client_version = "")
         : max_bytes_(max_bytes) {
         if (!std::regex_match(client, std::regex("[a-z0-9][a-z0-9_-]*")) || !max_bytes)
             throw std::invalid_argument("Invalid diagnostic log options");
@@ -131,7 +131,7 @@ class DiagnosticLog {
             if (directory.empty()) directory = default_directory();
             directory = std::filesystem::absolute(directory);
             std::filesystem::create_directories(directory);
-            header_ = format_record("info", std::string("OpenAxis SDK ") + sdk_version + " (C++); client=" + client + "; client_version=" + client_version);
+            header_ = format_record("info", std::string("OpenAxis SDK ") + sdk_version + " (C++); client=" + client + (client_version.empty() ? "" : "; client_version=" + client_version));
             auto stem = client + "-" + timestamp("%Y%m%dT%H%M%SZ");
             std::lock_guard<std::recursive_mutex> guard(registry_);
             int first = 1;
@@ -236,7 +236,7 @@ class DiagnosticLog {
         try { if (sink) sink(level, message); } catch (...) { }
         for (const auto &observer : sinks) try { observer(level, message); } catch (...) { }
     }
-    static std::shared_ptr<DiagnosticLog> configure(const std::string &client, Path directory = {}, const std::string &client_version = "unknown") {
+    static std::shared_ptr<DiagnosticLog> configure(const std::string &client, Path directory = {}, const std::string &client_version = "") {
         std::lock_guard<std::recursive_mutex> guard(registry_);
         auto &entry = configured_[client];
         if (!entry || entry->closed_) entry = std::make_shared<DiagnosticLog>(client, directory, 5*1024*1024, 10, client_version);

@@ -23,6 +23,8 @@ internal static class ClientContractTests
     {
         public readonly List<string> Events = new();
         public NavigationQuery? Query;
+        public readonly List<NavigationMarkerStyles> Styles = new();
+        public override void OnNavigationMarkerStyles(NavigationMarkerStyles snapshot) => Styles.Add(snapshot);
         public bool Inline;
         public override void OnMotionStart(long id) { Events.Add($"start:{id}"); throw new Exception("passive callback"); }
         public override void OnMotionEnd(long id) => Events.Add($"end:{id}");
@@ -73,6 +75,28 @@ internal static class ClientContractTests
         var cancellation = new CancellationTokenSource(); Set(client, "_cts", cancellation);
         var receive = (Task)Invoke(client, "ReceiveLoop", cancellation.Token)!;
         Set(client, "_receiveTask", receive);
+        var styles = NavigationMarkerStyles.Unpack(Program.Map(Program.LoadFixture("markers.json")["styles"]));
+        Invoke(client,"DispatchMessage",styles);
+        Check(owner.Styles.Count == 0,"unadvertised styles ignored");
+        await client.SendCapabilitiesAsync(new[]{"navigation"});
+        await Receive(first.Peer);
+        Invoke(client,"DispatchMessage",styles);
+        Check(owner.Styles.Count == 1 && client.MarkerStyles.Roles.ContainsKey("pivot"),"negotiated style cache");
+        // A subsequent RPC response orders the malformed snapshot against the assertions.
+        foreach (var packet in new Dictionary<string,object>[] {
+            new() { ["type"]="navigation.marker_styles", ["roles"]=false },
+            new() { ["type"]="request", ["id"]=7L, ["method"]="unrecognized.test.method" } })
+            await first.Peer.SendAsync(new ArraySegment<byte>(MessagePackSerializer.Serialize(packet)), WebSocketMessageType.Binary, true, CancellationToken.None);
+        var barrier = await Receive(first.Peer);
+        Check(barrier.ContainsKey("id") && Convert.ToInt64(barrier["id"]) == 7 && owner.Styles.Count == 1 &&
+            client.MarkerStyles.Roles.ContainsKey("pivot"), "malformed envelope ignored without losing a style");
+        styles.Roles.Clear();
+        Check(client.MarkerStyles.Roles.ContainsKey("pivot"),"cache survives listener mutation");
+        await client.CaptureNavigationSender()(new Capabilities { CapabilityValues = Array.Empty<string>() });
+        await Receive(first.Peer);
+        Check(owner.Styles.Count == 2 && client.MarkerStyles.Roles.Count == 0,"captured metadata withdrawal resets styles");
+        Invoke(client,"DispatchMessage",styles);
+        Check(owner.Styles.Count == 2,"withdrawn styles ignored");
         var fixture = Program.LoadFixture("client.json");
         foreach (var message in (IEnumerable)fixture["lifecycle"])
             Invoke(client, "DispatchMessage", MsgDispatch.Unpack(Program.Map(message)));

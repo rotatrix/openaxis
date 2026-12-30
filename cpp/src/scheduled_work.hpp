@@ -48,7 +48,7 @@ class ScheduledWork {
             generation = s.generation;
         }
         std::weak_ptr<State> weak = state;
-        s.scheduler->post([weak, generation] {
+        try { s.scheduler->post([weak, generation] {
             auto s = weak.lock();
             if (!s)
                 return;
@@ -60,7 +60,11 @@ class ScheduledWork {
             }
             if (s->run)
                 s->run();
-        });
+        }); } catch (...) {
+            std::lock_guard<std::mutex> lock(s.mutex);
+            if (s.generation == generation) s.posted = false;
+            throw; // A rejected host enqueue is not a connection failure.
+        }
     }
     void at(std::optional<double> deadline) {
         auto &s = *state;
@@ -79,7 +83,7 @@ class ScheduledWork {
         if (!deadline)
             return;
         std::weak_ptr<State> weak = state;
-        s.scheduler->post_at(*deadline, [weak, generation, timer] {
+        try { s.scheduler->post_at(*deadline, [weak, generation, timer] {
             auto s = weak.lock();
             if (!s)
                 return;
@@ -91,7 +95,14 @@ class ScheduledWork {
             }
             if (s->run)
                 s->run();
-        });
+        }); } catch (...) {
+            std::lock_guard<std::mutex> lock(s.mutex);
+            if (s.generation == generation && s.timer_generation == timer) {
+                ++s.timer_generation;
+                s.deadline.reset();
+            }
+            throw;
+        }
     }
 };
 } // namespace openaxis::detail

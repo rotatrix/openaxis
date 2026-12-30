@@ -66,7 +66,20 @@ namespace OpenAxis.Navigation
         private readonly INavigationObjectAdapter? _objectAdapter;
         private readonly Func<object, ObjectPoseValue?>? _objectObservation;
         private Binding? _objectContext;
-        private Vec3? _objectPivot;
+        private readonly OpenAxisClient _client;
+        private sealed class Reference
+        {
+            internal readonly Vec3 Point;
+            internal readonly Vec3? Anchor;
+            internal Reference(double[] point, double[]? anchor)
+            {
+                Point = new Vec3(point[0],point[1],point[2]);
+                if (anchor != null) Anchor = new Vec3(anchor[0],anchor[1],anchor[2]);
+            }
+        }
+        private Reference? _cameraReference, _objectReference;
+        private Vec3? _objectPivot => _objectReference?.Point;
+        private MarkerStyle _pivotStyle = MarkerStyle.DefaultPivot, _anchorStyle = MarkerStyle.DefaultAnchor;
         private readonly INavigationAdapter _adapter;
         private readonly INavigationScheduler _scheduler;
         private readonly Func<object, CameraPoseValue?>? _observation;
@@ -79,7 +92,10 @@ namespace OpenAxis.Navigation
         private bool _scheduled, _draining, _closed, _cleanup;
         private Binding? _context;
         private NavigationState? _navigation;
-        private Vec3? _pivot;
+        private Vec3? _pivot => _cameraReference?.Point;
+        private readonly bool _reportsViewportBounds;
+        private bool _viewportPending, _viewportSupported;
+        private long _viewportVersion;
         private Work? _deferredPose;
         private Func<Msg, Task>? _send;
         private readonly NavigationObserver? _observer;
@@ -92,10 +108,10 @@ namespace OpenAxis.Navigation
 
         private void Notify(Action<NavigationObserver> callback)
         {
-            if (_diagnostics != null) try { callback(_diagnostics); } catch { }
+            if (_diagnostics != null) try { callback(_diagnostics); } catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", $"Navigation host callback failed: {ex}"); }
             if (_observer == null) return;
             try { callback(_observer); }
-            catch (Exception ex) { Trace.TraceInformation($"Navigation observer failed: {ex.Message}"); }
+            catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", $"Navigation observer failed: {ex}"); }
         }
 
         public NavigationSession(OpenAxisClient client, INavigationAdapter adapter, INavigationScheduler scheduler,
@@ -111,6 +127,20 @@ namespace OpenAxis.Navigation
                 objectObservation, objectComparison, diagnostics)
         { }
 
+        public NavigationSession(OpenAxisClient client, INavigationAdapter adapter, INavigationScheduler scheduler,
+            bool reportsViewportBounds,
+            Func<object, CameraPoseValue?>? observation = null, Func<double>? clock = null,
+            double timeout = 1, int maxQueries = 32, int maxWork = 64, int drainBudget = 32,
+            Func<CameraPoseValue, CameraPoseValue, PoseDifference>? comparison = null,
+            NavigationObserver? observer = null, INavigationObjectAdapter? objectAdapter = null,
+            Func<object, ObjectPoseValue?>? objectObservation = null,
+            Func<ObjectPoseValue, ObjectPoseValue, PoseDifference>? objectComparison = null,
+            OpenAxis.Diagnostics.NavigationDiagnostics? diagnostics = null)
+            : this(client, adapter, scheduler, client.CaptureNavigationSender, observation, clock,
+                timeout, maxQueries, maxWork, drainBudget, comparison, observer, objectAdapter,
+                objectObservation, objectComparison, diagnostics, reportsViewportBounds)
+        { }
+
         // Tests replace transport without exposing an escape hatch from captured-
         // connection delivery guarantees to integration authors.
         internal NavigationSession(OpenAxisClient client, INavigationAdapter adapter, INavigationScheduler scheduler,
@@ -121,10 +151,11 @@ namespace OpenAxis.Navigation
             NavigationObserver? observer = null, INavigationObjectAdapter? objectAdapter = null,
             Func<object, ObjectPoseValue?>? objectObservation = null,
             Func<ObjectPoseValue, ObjectPoseValue, PoseDifference>? objectComparison = null,
-            OpenAxis.Diagnostics.NavigationDiagnostics? diagnostics = null)
+            OpenAxis.Diagnostics.NavigationDiagnostics? diagnostics = null, bool reportsViewportBounds = false)
         {
             if (Math.Min(maxQueries, Math.Min(maxWork, drainBudget)) < 1) throw new ArgumentOutOfRangeException(nameof(maxQueries));
-            _adapter = adapter; _scheduler = scheduler; _observation = observation;
+            _client = client; _adapter = adapter; _scheduler = scheduler; _observation = observation;
+            _reportsViewportBounds = reportsViewportBounds;
             _observer = observer;
             _diagnostics = diagnostics;
             _diagnostics?.Bind(comparison, objectComparison);
@@ -149,14 +180,14 @@ namespace OpenAxis.Navigation
         private void PostDiagnostic(Action<NavigationObserver> action)
         {
             try { _scheduler.Post(() => { if (!_closed) Notify(action); }); }
-            catch { } // Optional observer dispatch must not change navigation.
+            catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", $"Navigation host callback failed: {ex}"); } // Optional observer dispatch must not change navigation.
         }
 
         private void Wake()
         {
             lock (_gate)
             {
-                if (_scheduled || _draining || (_queue.Count == 0 && !_cleanup && !_state.Ending)) return;
+                if (_scheduled || _draining || (_queue.Count == 0 && !_cleanup && !_state.Ending && !_viewportPending)) return;
                 _scheduled = true;
             }
             try { _scheduler.Post(Drain); }
@@ -183,7 +214,7 @@ namespace OpenAxis.Navigation
             }
             else if (_queue.Last != null && kind != "query" && _queue.Last.Value.Kind == kind
                 && Nullable.Equals(_queue.Last.Value.Token, token)) _queue.Last.Value = work;
-            else if (_queue.Count(w => w.Kind != "pose" && w.Kind != "object_pose") < _maxWork) _queue.AddLast(work);
+            else if (_queue.Count(w => w.Kind != "pose" && w.Kind != "object_pose" && w.Kind != "styles") < _maxWork) _queue.AddLast(work);
             else return false;
             return true;
         }
@@ -208,10 +239,14 @@ namespace OpenAxis.Navigation
                 _performance.Finish("connection_changed", _clock());
                 _state.Connection(); _objects.Connection();
                 retired = _queries.ToArray();
+                var roles = state == ConnectionState.Connected ? _client.MarkerStyles.Roles : new Dictionary<string,object>();
+                _pivotStyle = MarkerStyle.Resolve(roles,"pivot",MarkerStyle.DefaultPivot);
+                _anchorStyle = MarkerStyle.Resolve(roles,"anchor",MarkerStyle.DefaultAnchor);
                 _queue.Clear();
                 _cleanup = true;
                 _cleanupReason = "connection_changed";
                 _send = state == ConnectionState.Connected ? _captureSender() : null;
+                _viewportVersion++; _viewportSupported = _reportsViewportBounds; _viewportPending = _send != null;
             }
             foreach (var work in retired) Reply(work, null, false);
             Wake();
@@ -283,7 +318,7 @@ namespace OpenAxis.Navigation
             Wake();
         }
         public override void OnNavigationState(NavigationState state) => Feedback("navigation", state.GestureId, NavigationState.Unpack(state.Pack()));
-        public override void OnCameraPivot(CameraPivot pivot) => Feedback("pivot", pivot.GestureId, new Vec3(pivot.Point[0], pivot.Point[1], pivot.Point[2]));
+        public override void OnCameraPivot(CameraPivot pivot) => Feedback("pivot", pivot.GestureId, new Reference(pivot.Point,pivot.Anchor));
         public override void OnObjectPose(ObjectPose pose)
         {
             SessionEffect? effect = null;
@@ -308,7 +343,7 @@ namespace OpenAxis.Navigation
             if (rejected) PostDiagnostic(o => o.OutputRejected("object.pose", pose.GestureId!.Value, "inactive_or_stale_output"));
             Wake();
         }
-        public override void OnObjectPivot(ObjectPivot pivot) => Feedback("object_pivot", pivot.GestureId, new Vec3(pivot.Point[0], pivot.Point[1], pivot.Point[2]));
+        public override void OnObjectPivot(ObjectPivot pivot) => Feedback("object_pivot", pivot.GestureId, new Reference(pivot.Point,pivot.Anchor));
         public void NativeObjectChanged()
         {
             lock (_gate) if (!_closed && _objects.Ready) Enqueue("object_observe", _objects.Token);
@@ -320,6 +355,121 @@ namespace OpenAxis.Navigation
                 if (!_closed && gestureId == _state.GestureId && !_state.Ending) Enqueue(kind, _state.Token, value);
             Wake();
         }
+        internal void RefreshClientStyles() => UpdateStyles(null);
+
+        public override void OnNavigationMarkerStyles(NavigationMarkerStyles snapshot) => UpdateStyles(snapshot);
+
+        private void UpdateStyles(NavigationMarkerStyles? snapshot)
+        {
+            lock (_gate)
+            {
+                // Read the latest cache under the session lock. A delayed notification
+                // from before withdrawal or reconnect must not restore an old style.
+                snapshot ??= _client.MarkerStyles;
+                var pivot = MarkerStyle.Resolve(snapshot.Roles,"pivot",MarkerStyle.DefaultPivot);
+                var anchor = MarkerStyle.Resolve(snapshot.Roles,"anchor",MarkerStyle.DefaultAnchor);
+                if (_closed || _send == null || (_pivotStyle.SameAs(pivot) && _anchorStyle.SameAs(anchor))) return;
+                _pivotStyle = pivot; _anchorStyle = anchor;
+                if (!_state.GestureId.HasValue || _state.Ending) return;
+                RemoveWork(w => w.Kind == "styles");
+                _queue.AddLast(new Work("styles",_state.Token,null));
+            }
+            Wake();
+        }
+
+        private void ShowMarkers(Binding binding, bool objects, Reference? reference, bool refresh = false)
+        {
+            object adapter = objects ? (object)_objectAdapter! : _adapter;
+            try
+            {
+                if (adapter is INavigationMarkerRenderer renderer)
+                {
+                    var markers = new List<NavigationMarker>(2);
+                    lock (_gate)
+                    {
+                        if (reference != null)
+                        {
+                            if (_closed || !_state.Current(binding.Token)) return;
+                            markers.Add(new NavigationMarker(MarkerRole.Pivot,reference.Point,_pivotStyle));
+                            if (reference.Anchor is Vec3 anchor && !anchor.Equals(reference.Point))
+                                markers.Add(new NavigationMarker(MarkerRole.Anchor,anchor,_anchorStyle));
+                        }
+                    }
+                    renderer.ShowNavigationMarkers(binding.Context,objects ? NavigationTarget.Object : NavigationTarget.Camera,markers.AsReadOnly());
+                }
+                else if (!refresh)
+                {
+                    if (objects) _objectAdapter!.ShowPivot(binding.Context,reference?.Point);
+                    else _adapter.ShowPivot(binding.Context,reference?.Point);
+                }
+            }
+            catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error",$"Navigation marker callback failed: {ex}"); }
+        }
+
+        private void RefreshMarkers(SessionToken token, Binding? binding, bool objects, Reference? reference)
+        {
+            if (reference != null && binding != null && binding.Token.Equals(token) && Valid(token,binding.Context,objects))
+                ShowMarkers(binding,objects,reference,true);
+        }
+
+        public void ViewportChanged()
+        {
+            lock (_gate) {
+                if (_closed) return;
+                _viewportVersion++; _viewportPending = _send != null;
+            }
+            Wake();
+        }
+
+        private void ReportViewport()
+        {
+            long version; SessionToken token; Binding? bound; Func<Msg, Task>? send;
+            lock (_gate) {
+                _viewportPending = false; version = _viewportVersion;
+                token = _state.Token; bound = _context; send = _send;
+            }
+            bool Current() {
+                lock (_gate) {
+                    if (_closed || version != _viewportVersion || send != _send || token.Epoch != _state.Epoch) return false;
+                    if (token.Equals(_state.Token)) return true;
+                }
+                ViewportChanged();
+                return false;
+            }
+            if (send == null) return;
+            object? value = NavigationQuery.Unavailable;
+            try {
+                var context = bound != null ? bound.Context : _adapter.CaptureContext();
+                if (!Current()) return;
+                if (context == null) { if (_viewportSupported) value = new Dictionary<string, object> { { "bounds", null! } }; }
+                else if (!_adapter.IsCurrent(context)) {
+                    if (bound != null && Current()) { ContextChanged(); return; }
+                    if (_viewportSupported) value = new Dictionary<string, object> { { "bounds", null! } };
+                } else {
+                    if (!Current()) return;
+                    var capture = _adapter.BeginQuery(context);
+                    if (!Current()) return;
+                    value = capture.Resolve("viewport.bounds");
+                    if (!Current()) return;
+                    if (!_adapter.IsCurrent(context)) {
+                        if (bound != null && Current()) { ContextChanged(); return; }
+                        value = NavigationQuery.Unavailable;
+                    }
+                }
+                if (value != null && !ReferenceEquals(value, NavigationQuery.Unavailable)) value = ViewportBounds.NormalizeValue(value);
+            } catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", "Viewport capture failed: " + ex); value = NavigationQuery.Unavailable; }
+            if (!Current()) return;
+            if (value == null || ReferenceEquals(value, NavigationQuery.Unavailable)) {
+                if (!_viewportSupported) return;
+                value = new Dictionary<string, object> { { "bounds", null! } };
+            }
+            _viewportSupported = true;
+            long? gesture;
+            lock (_gate) gesture = bound != null && _state.Current(bound.Token) ? _state.GestureId : null;
+            var message = new ViewportBounds { Bounds = (Dictionary<string, object>?)((Dictionary<string, object>)value)["bounds"], GestureId = gesture };
+            Submit(message, token.Epoch, send, gesture.HasValue ? token : (SessionToken?)null, viewportVersion: version);
+        }
+
         public void NativeCameraChanged()
         {
             lock (_gate) if (!_closed && _state.Ready) Enqueue("observe", _state.Token);
@@ -330,6 +480,7 @@ namespace OpenAxis.Navigation
             SessionEffect effect;
             lock (_gate) effect = _state.Cancel(_state.Token, "context_changed");
             Publish(effect);
+            if (effect.Kind != "cancel") ViewportChanged();
         }
 
         public void CheckContext()
@@ -344,7 +495,7 @@ namespace OpenAxis.Navigation
         private bool Valid(SessionToken token, object context, bool objects = false)
         {
             bool adapterValid;
-            try { adapterValid = objects ? _objectAdapter!.IsCurrent(context) : _adapter.IsCurrent(context); } catch { adapterValid = false; }
+            try { adapterValid = objects ? _objectAdapter!.IsCurrent(context) : _adapter.IsCurrent(context); } catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", $"Navigation context callback failed: {ex}"); adapterValid = false; }
             bool current;
             SessionEffect? effect = null;
             lock (_gate)
@@ -390,6 +541,7 @@ namespace OpenAxis.Navigation
                 if (!_queries.Contains(work)) return;
                 bound = work.Token.HasValue ? _context : null;
             }
+            long viewportVersion; lock (_gate) viewportVersion = _viewportVersion;
             var started = _clock();
             try
             {
@@ -423,7 +575,10 @@ namespace OpenAxis.Navigation
                     }
                     var factStarted = _clock();
                     object? value;
-                    try { value = name.StartsWith("object.", StringComparison.Ordinal) ? objectCapture!.Resolve(name) : capture!.Resolve(name); }
+                    try {
+                        value = name.StartsWith("object.", StringComparison.Ordinal) ? objectCapture!.Resolve(name) : capture!.Resolve(name);
+                        if (name == "viewport.bounds" && value != null && !ReferenceEquals(value, NavigationQuery.Unavailable)) value = ViewportBounds.NormalizeValue(value);
+                    }
                     catch (Exception ex)
                     {
                         Trace.TraceInformation($"Navigation fact {name} failed: {ex.Message}");
@@ -444,10 +599,10 @@ namespace OpenAxis.Navigation
                 var adapterValid = (context == null || _adapter.IsCurrent(context)) && (objectContext == null || _objectAdapter!.IsCurrent(objectContext));
                 if (work.Token.HasValue) adapterValid &= BoundContextsValid(work.Token.Value);
                 ObjectPoseValue? objectInitial = _objectObservation == null ? objectFact : null;
-                if (_objectObservation != null && objectCapture != null) try { objectInitial = objectCapture.InitialObjectObservation(); } catch { }
+                if (_objectObservation != null && objectCapture != null) try { objectInitial = objectCapture.InitialObjectObservation(); } catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", $"Navigation host callback failed: {ex}"); }
                 CameraPoseValue? observation = null;
                 if (_observation != null && capture != null)
-                    try { observation = capture.InitialCameraObservation(); } catch { }
+                    try { observation = capture.InitialCameraObservation(); } catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", $"Navigation host callback failed: {ex}"); }
                 bool valid;
                 lock (_gate)
                 {
@@ -467,6 +622,14 @@ namespace OpenAxis.Navigation
                     }
                 }
                 if (!valid && work.Token.HasValue) CancelQueryContext(work.Token.Value);
+                lock (_gate) {
+                    var values = (Dictionary<string, object>)result["values"];
+                    bool viewportFirst = result.TryGetValue("first", out var firstValue) && firstValue is Dictionary<string, object> first && (string)first["name"] == "viewport.bounds";
+                    if (viewportVersion != _viewportVersion) {
+                        values.Remove("viewport.bounds");
+                        if (viewportFirst) result["first"] = null!;
+                    } else if (valid && (values.ContainsKey("viewport.bounds") || viewportFirst)) _viewportSupported = true;
+                }
                 Reply(work, valid ? result : null);
                 if (valid) Notify(o => o.QueryCompleted(work.Query, result, (_clock() - started) * 1000));
                 else Notify(o => o.QueryFailed(work.Query, "Navigation context changed", (_clock() - started) * 1000));
@@ -495,12 +658,27 @@ namespace OpenAxis.Navigation
             lock (_gate) current = !_closed && _state.Current(token);
             if (!current) return;
             if (!BoundContextsValid(token)) return;
+            if (work.Kind == "styles")
+            {
+                RefreshMarkers(token,_context,false,_cameraReference);
+                RefreshMarkers(token,_objectContext,true,_objectReference);
+                return;
+            }
             if (work.Kind == "navigation") { _navigation = (NavigationState)work.Value!; Notify(o => o.NavigationStateChanged(_navigation)); ReleaseDeferred(); return; }
             lock (_gate) { bound = objects ? _objectContext : _context; current = !_closed && _state.Current(token); }
             if (!current || bound == null || !bound.Token.Equals(token) || !Valid(token, bound.Context, objects)) return;
             var context = bound.Context;
-            if (work.Kind == "object_pivot") { _objectPivot = (Vec3)work.Value!; try { _objectAdapter!.ShowPivot(context, _objectPivot); } catch { } return; }
-            if (work.Kind == "pivot") { _pivot = (Vec3)work.Value!; try { _adapter.ShowPivot(context, _pivot); } catch { } ReleaseDeferred(); return; }
+            if (work.Kind == "pivot" || work.Kind == "object_pivot")
+            {
+                var reference = (Reference)work.Value!;
+                var previous = objects ? _objectReference : _cameraReference;
+                bool anchorOnly = previous != null && previous.Point.Equals(reference.Point) &&
+                    !Nullable.Equals(previous.Anchor,reference.Anchor);
+                if (objects) _objectReference = reference; else _cameraReference = reference;
+                ShowMarkers(bound,objects,reference,refresh: anchorOnly);
+                if (!objects) ReleaseDeferred();
+                return;
+            }
             if (work.Kind == "pose" && _navigation?.Camera?.Mode == "orbit" && !_pivot.HasValue)
             { _deferredPose = work; return; }
             PerformanceStream? perf;
@@ -512,8 +690,8 @@ namespace OpenAxis.Navigation
             CameraPoseValue? actual = null;
             var hasObservation = objects ? _objectObservation != null : _observation != null;
             var observationStarted = hasObservation ? _clock() : 0;
-            if (objects) { if (_objectObservation != null) try { actual = _objectObservation(context)?.ToState(); } catch { } }
-            else if (_observation != null) try { actual = _observation(context); } catch { }
+            if (objects) { if (_objectObservation != null) try { actual = _objectObservation(context)?.ToState(); } catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", $"Navigation host callback failed: {ex}"); } }
+            else if (_observation != null) try { actual = _observation(context); } catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", $"Navigation host callback failed: {ex}"); }
             if (hasObservation) perf?.Observation.Add(_clock() - observationStarted);
             if (!Valid(token, context, objects)) return;
             SessionEffect effect;
@@ -548,7 +726,7 @@ namespace OpenAxis.Navigation
                     }
                     else result = _adapter.ApplyCamera(context, ((AcceptedCameraPose)work.Value!).Pose, _navigation, _pivot);
                 }
-                catch { result = new NavigationWriteResult(false); }
+                catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", $"Navigation apply callback failed: {ex}"); result = new NavigationWriteResult(false); }
                 perf?.Applied(applyStarted, _clock(), result.Success, receivedAt);
                 Notify(o => o.WriteCompleted(context, objects ? "object" : "camera", ((AcceptedCameraPose)work.Value!).Pose, result.Realized, result.Success));
                 Valid(token, context, objects); // completion must not seed an invalid adapter context
@@ -568,7 +746,7 @@ namespace OpenAxis.Navigation
             lock (_gate) Enqueue(work.Kind, work.Token, work.Value);
         }
 
-        private void Submit(Msg message, long epoch, Func<Msg, Task>? send, SessionToken? token = null, long? deltaId = null, Msg? before = null, bool objects = false)
+        private void Submit(Msg message, long epoch, Func<Msg, Task>? send, SessionToken? token = null, long? deltaId = null, Msg? before = null, bool objects = false, long? viewportVersion = null)
         {
             if (send == null) return;
             var stream = objects ? _objects : _state;
@@ -578,6 +756,7 @@ namespace OpenAxis.Navigation
                 lock (_gate)
                 {
                     if (epoch != _state.Epoch || _closed) return;
+                    if (viewportVersion.HasValue && (viewportVersion != _viewportVersion || (token.HasValue && !_state.Current(token.Value)))) return;
                     if (deltaId.HasValue && (!_state.Current(token!.Value) || stream.PendingId != deltaId)) return;
                 }
                 try
@@ -596,7 +775,7 @@ namespace OpenAxis.Navigation
                     lock (_gate)
                     {
                         if (deltaId.HasValue) effect = stream.SendFailed(token!.Value, deltaId.Value);
-                        else if (token.HasValue) effect = _state.Cancel(token.Value, "navigation_reply_send_failed");
+                        else if (token.HasValue && !viewportVersion.HasValue) effect = _state.Cancel(token.Value, "navigation_reply_send_failed");
                     }
                     if (effect != null) Publish(effect, objects);
                 }
@@ -621,7 +800,13 @@ namespace OpenAxis.Navigation
                     _state.Cancel(token, effect.Reason ?? "cancelled");
                     _objects.Cancel(token, effect.Reason ?? "cancelled");
                     if (token.Epoch == _state.Epoch && _state.Generation == token.Generation + 1)
-                    { _cleanup = true; _cleanupReason = effect.Reason ?? "cancelled"; }
+                    {
+                        _cleanup = true; _cleanupReason = effect.Reason ?? "cancelled";
+                        if (effect.Reason == "context_changed") {
+                            _viewportVersion++;
+                            _viewportPending = send != null;
+                        }
+                    }
                     RemoveWork(w => w.Token.HasValue && w.Token.Value.Equals(token));
                     retired = _queries.Where(q => q.Token.HasValue && q.Token.Value.Equals(token)).ToArray();
                 }
@@ -692,10 +877,10 @@ namespace OpenAxis.Navigation
                     lock (_gate) { cleanup = _cleanup; reason = _cleanupReason; _cleanup = false; }
                     if (cleanup)
                     {
-                        if (_context != null) try { _adapter.ShowPivot(_context.Context, null); } catch { }
-                        if (_objectContext != null) try { _objectAdapter!.ShowPivot(_objectContext.Context, null); } catch { }
-                        _objectContext = null; _objectPivot = null;
-                        _context = null; _navigation = null; _pivot = null; _deferredPose = null;
+                        if (_context != null) ShowMarkers(_context,false,null);
+                        if (_objectContext != null) ShowMarkers(_objectContext,true,null);
+                        _objectContext = null; _objectReference = null;
+                        _context = null; _navigation = null; _cameraReference = null; _deferredPose = null;
                         if (_uiGesture.HasValue) Notify(o => o.GestureFinished(_uiGesture.Value, reason));
                         _uiGesture = null;
                     }
@@ -706,6 +891,8 @@ namespace OpenAxis.Navigation
                         _uiGesture = active;
                         Notify(o => o.GestureStarted(active.Value));
                     }
+                    bool viewportPending; lock (_gate) viewportPending = _viewportPending;
+                    if (viewportPending) { ReportViewport(); continue; }
                     Work? work;
                     lock (_gate)
                     {
@@ -734,6 +921,7 @@ namespace OpenAxis.Navigation
                 if (_closed) return;
                 _performance.Finish("closed", _clock());
                 _closed = true; _state.Connection(); _objects.Connection();
+                _viewportPending = false; _viewportVersion++;
                 retired = _queries.ToArray(); _queue.Clear(); _cleanup = true;
                 _cleanupReason = "closed";
             }

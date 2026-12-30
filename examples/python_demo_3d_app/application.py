@@ -11,9 +11,11 @@ import sys
 import json
 from pathlib import Path
 
+from openaxis import viewport
+
 SCENE = json.loads((Path(__file__).resolve().parent.parent / "demo_3d_scene/scene.json").read_text())
 from panda3d.core import (
-    AmbientLight, DirectionalLight, BitMask32, Camera as PandaCamera, CollisionHandlerQueue,
+    CardMaker, Texture, AmbientLight, DirectionalLight, BitMask32, Camera as PandaCamera, CollisionHandlerQueue,
     CollisionNode, CollisionPolygon, CollisionRay, CollisionTraverser, KeyboardButton, LineSegs, Geom, GeomNode, GeomTriangles, GeomVertexData, GeomVertexFormat, GeomVertexWriter,
     ModifierButtons, NodePath, OrthographicLens, PerspectiveLens, Point2, Point3, Quat, Vec3,
     WindowProperties, loadPrcFileData, DepthTestAttrib, RenderAttrib, TransparencyAttrib,
@@ -83,8 +85,8 @@ class MyScene:
         self.scene = NodePath('example-scene')
         self.camera_node = self.scene.attach_new_node(PandaCamera('example-camera'))
         self.size = (900,600)
-        self.pivot = self.selected = None
-        self.object_pivot = None
+        self.selected = None
+        self.navigation_markers = {}
         self.alive = True
         self._diagnostic_world_points = ()
         self.shapes = tuple(MyShape(tuple(item['min']),tuple(item['max']),
@@ -98,6 +100,8 @@ class MyScene:
         self.free_camera = False
         self.on_navigation_changed = lambda: None
         self.on_focus_changed = lambda: None
+        self.on_viewport_changed = lambda: None
+        self.viewport_sample = None
         self.on_object_changed = lambda: None
         self.object_nodes = []
         for index, box in enumerate(self.shapes):
@@ -187,11 +191,11 @@ class MyScene:
         end = Point3(*hit) if hit is not None else origin+direction*self.camera_node.node().get_lens().get_far()
         return tuple(origin),tuple(end)
 
-    def set_pivot_marker(self, point, object_marker=False):
-        if object_marker:
-            self.object_pivot = point
-        else:
-            self.pivot = point
+    def replace_navigation_markers(self, context, target, markers):
+        if markers:
+            self.navigation_markers[target] = (context, markers)
+        elif target in self.navigation_markers and self.navigation_markers[target][0] is context:
+            del self.navigation_markers[target]
 
     def get_object_pose(self, index):
         node = self.object_nodes[index]
@@ -365,50 +369,8 @@ class MyApplication(MyScene):
             model.set_color(*box.color)
             model.set_collide_mask(BitMask32.all_off())
             self.models.append(model)
-        # Camera-facing world geometry: opaque in front, faint behind the scene.
-        vertices = GeomVertexData('pivot',GeomVertexFormat.get_v3(),Geom.UH_static)
-        writer = GeomVertexWriter(vertices,'vertex')
-        writer.add_data3(0,0,0)
-        for i in range(33):
-            writer.add_data3(cos(i*pi/16),sin(i*pi/16),0)
-        triangles = GeomTriangles(Geom.UH_static)
-        for i in range(1,33):
-            triangles.add_vertices(0,i,i+1)
-            triangles.close_primitive()
-        geometry = Geom(vertices)
-        geometry.add_primitive(triangles)
-        node = GeomNode('pivot')
-        node.add_geom(geometry)
-        ring_data = GeomVertexData('pivot-rim',GeomVertexFormat.get_v3(),Geom.UH_static)
-        ring_writer = GeomVertexWriter(ring_data,'vertex')
-        ring_triangles = GeomTriangles(Geom.UH_static)
-        for i in range(33):
-            for radius in (1., 5.5/4):
-                ring_writer.add_data3(radius*cos(i*pi/16),radius*sin(i*pi/16),0)
-        for i in range(32):
-            j = 2*i
-            ring_triangles.add_vertices(j,j+1,j+3)
-            ring_triangles.add_vertices(j,j+3,j+2)
-        ring_geom = Geom(ring_data)
-        ring_geom.add_primitive(ring_triangles)
-        ring_node = GeomNode('pivot-rim')
-        ring_node.add_geom(ring_geom)
-        self.marker = self.scene.attach_new_node('pivot')
-        self.marker.set_collide_mask(BitMask32.all_off())
-        self.marker.set_light_off(1)
-        self.marker.set_two_sided(True)
-        self.marker.set_depth_write(False)
-        for hidden in (False, True):
-            layer = self.marker.attach_new_node('occluded' if hidden else 'visible')
-            layer.set_attrib(DepthTestAttrib.make(RenderAttrib.M_greater if hidden else RenderAttrib.M_less_equal))
-            layer.set_transparency(TransparencyAttrib.M_alpha)
-            layer.set_bin('fixed',101 if hidden else 100)
-            alpha = .2 if hidden else 1.
-            layer.attach_new_node(node.make_copy()).set_color(0,1,0,alpha)
-            layer.attach_new_node(ring_node.make_copy()).set_color(0,0,0,alpha)
-        self.marker.set_collide_mask(BitMask32.all_off())
-        self.marker.hide()
-        self.object_marker = self.marker.copy_to(self.scene)
+        self.marker_nodes = {}
+        self.depth_occlusion = True
         self.label = OnscreenText(text='',pos=(-1.25,-.94),scale=.04,fg=(1,1,1,1),align=0,mayChange=True)
         self._connection_status = 'Connecting...'
         self.edit_label = OnscreenText(text='EDITING OBJECT',
@@ -467,6 +429,7 @@ class MyApplication(MyScene):
         self.base.userExit = self.request_close
         # Listen independently so ShowBase keeps its own window-event handler.
         self._focused = self.has_focus()
+        self.viewport_sample = self._capture_viewport()
         self._window_events = DirectObject()
         self._window_events.accept('window-event', self._window_changed)
         # After input events, before Panda's render task (sort 50).
@@ -636,6 +599,24 @@ class MyApplication(MyScene):
     def request_close(self):
         self.alive = False
 
+    def _capture_viewport(self):
+        window = self.base.win
+        if window is None or window.get_properties().get_minimized():
+            return viewport.clear()
+        handle = window.get_window_handle().get_int_handle()
+        if sys.platform == 'win32':
+            return viewport.from_hwnd(handle)
+        if sys.platform == 'darwin':
+            return viewport.from_nsview(handle)
+        width, height = window.get_x_size(), window.get_y_size()
+        if width <= 0 or height <= 0:
+            return viewport.clear()
+        # Panda exposes the XID of its own top-level window, but no Display*.
+        ref = None
+        if handle and window.get_type().get_name() in ('glxGraphicsWindow', 'x11GraphicsWindow'):
+            ref = viewport.WindowRef('x11-xid', str(handle))
+        return viewport.client_relative(viewport.Rect(0, 0, width, height), ref)
+
     def pump_events(self):
         self.base.task_mgr.step()
 
@@ -646,6 +627,10 @@ class MyApplication(MyScene):
         if size != self.size:
             self.size = size
             self._update_lens()
+        sample = self._capture_viewport()
+        if sample != self.viewport_sample:
+            self.viewport_sample = sample
+            self.on_viewport_changed()
         if not self.has_focus():
             self._end_drag()
         pixel = self.get_cursor_position()
@@ -669,20 +654,88 @@ class MyApplication(MyScene):
         if self._native_wheel is not None:
             for steps in self._native_wheel.drain():
                 self._zoom(steps)
-        for marker,point in ((self.marker,self.pivot),(self.object_marker,self.object_pivot)):
-            marker.hide()
-            if point is not None and (projected := self.project(point)) is not None:
-                marker.set_pos(*point)
-                marker.set_quat(self.camera_node.get_quat(self.scene))
-                depth = -self.camera_node.get_relative_point(self.scene,Point3(*point)).z
-                camera = self.get_camera()
-                span = camera.vertical_span if camera.vertical_span is not None else 2*depth*tan(camera.vertical_fov/2)
-                marker.set_scale(4*span/self.size[1])
-                marker.show()
+        self._draw_markers()
         self._update_status()
         self._draw_diagnostics()
         self._update_lens()
         return task.cont
+
+    def marker_pixel_ratio(self):
+        window = self.base.win
+        if sys.platform == 'win32':
+            import ctypes
+            hwnd = window.get_window_handle().get_int_handle()
+            dpi = ctypes.windll.user32.GetDpiForWindow(ctypes.c_void_p(hwnd))
+            if dpi:
+                return dpi / 96
+        return max(window.get_fb_y_size() / max(1, window.get_y_size()),
+                   window.get_pipe().get_display_zoom())
+
+    def _make_marker(self, style, ratio):
+        bitmap = style.rasterize(ratio)
+        texture = Texture('navigation glyph')
+        texture.setup_2d_texture(bitmap.width, bitmap.height, Texture.T_unsigned_byte, Texture.F_rgba8)
+        texture.set_ram_image_as(bitmap.pixels, 'RGBA')
+        texture.set_minfilter(Texture.FT_linear)
+        texture.set_magfilter(Texture.FT_linear)
+        texture.set_wrap_u(Texture.WM_clamp)
+        texture.set_wrap_v(Texture.WM_clamp)
+        card = CardMaker('glyph')
+        card.set_frame(Point3(-.5,-.5,0), Point3(.5,-.5,0), Point3(.5,.5,0), Point3(-.5,.5,0))
+        root = self.scene.attach_new_node('navigation marker')
+        root.set_texture(texture)
+        root.set_light_off(1)
+        root.set_two_sided(True)
+        root.set_depth_write(False)
+        root.set_transparency(TransparencyAttrib.M_alpha)
+        passes = ((RenderAttrib.M_less_equal, 1.), (RenderAttrib.M_greater, .2)) if self.depth_occlusion else (
+            (RenderAttrib.M_always, 1.),)
+        for index, (test, alpha) in enumerate(passes):
+            layer = root.attach_new_node(card.generate())
+            layer.set_attrib(DepthTestAttrib.make(test))
+            layer.set_color(1, 1, 1, alpha)
+            layer.set_bin('fixed', 100 + index)
+        root.set_collide_mask(BitMask32.all_off())
+        return root, bitmap.logical_width
+
+    def _draw_markers(self):
+        if not self.navigation_markers and not self.marker_nodes:
+            return
+        ratio = self.marker_pixel_ratio()
+        camera = self.get_camera()
+        active = set()
+        for target, (_, markers) in self.navigation_markers.items():
+            for marker in markers:
+                key = (target, marker.role)
+                active.add(key)
+                artwork = (marker.style, ratio, self.depth_occlusion)
+                cached = self.marker_nodes.get(key)
+                if cached is None or cached[0] != artwork:
+                    if cached and cached[1] is not None:
+                        cached[1].remove_node()
+                    try:
+                        node, logical_size = self._make_marker(marker.style, ratio)
+                    except ValueError:  # A native style may exceed the bitmap size limit.
+                        node, logical_size = None, 0
+                    self.marker_nodes[key] = artwork, node, logical_size
+                _, node, logical_size = self.marker_nodes[key]
+                if node is None:
+                    continue
+                projected = self.project(marker.point)
+                if projected is None:
+                    node.hide()
+                    continue
+                span = camera.vertical_span
+                if span is None:
+                    span = 2 * projected[2] * tan(camera.vertical_fov / 2)
+                node.set_pos(*marker.point)
+                node.set_quat(self.camera_node.get_quat(self.scene))
+                node.set_scale(logical_size * ratio * span / max(1, self.base.win.get_fb_y_size()))
+                node.show()
+        for key in self.marker_nodes.keys() - active:
+            _, node, _ = self.marker_nodes.pop(key)
+            if node is not None:
+                node.remove_node()
 
     def _draw_diagnostics(self):
         # Only the renderer is application code; content/styles come from SDK.
@@ -694,7 +747,8 @@ class MyApplication(MyScene):
             self._diagnostic_world_points = ()
             self._diagnostic_key = None
             return
-        key = (frame.revision,frame.expires_at,self.size)
+        key = (frame.revision,frame.expires_at,self.size,
+               self.get_camera() if frame.boxes else None)
         if key == self._diagnostic_key:
             return
         self._diagnostic_key = key
@@ -731,6 +785,17 @@ class MyApplication(MyScene):
             node.set_depth_write(False)
             node.set_collide_mask(BitMask32.all_off())
             self._diagnostic_nodes.append(node)
+        # Label a visible corner, or the center when every corner is offscreen.
+        # Camera motion reprojects these world-space bounds without another pick.
+        from openaxis.navigation_diagnostics import box_label_positions
+        for box, x, y in box_label_positions(frame.boxes, self.project, self.size):
+            label = OnscreenText(text=box.label.replace('\u00b7','|'),
+                parent=self.base.render2d,
+                pos=(2*x/self.size[0]-1,1-2*y/self.size[1]),
+                scale=(24/self.size[0],24/self.size[1]),
+                fg=tuple(c/255 for c in self.diagnostic_colors[box.tone])+(.8,),
+                align=0, shadow=(0,0,0,1))
+            self._diagnostic_nodes.append(label)
         screen = LineSegs()
         screen.set_thickness(2)
         for marker in frame.markers:

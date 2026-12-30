@@ -28,6 +28,14 @@ void render_navigation_overlay(const MyApplication &app,
             if (pa && pb)
                 draw->AddLine(pixel(*pa), pixel(*pb), color(segment.tone, segment.opacity), float(segment.width));
         }
+        auto labels = openaxis::box_label_positions(frame.boxes, [&](auto point) { return app.project(point); },
+                                                    app.width, app.height);
+        for (const auto &label : labels) {
+            const auto &box = frame.boxes[label.box];
+            const float x = static_cast<float>(label.x), baseline = static_cast<float>(label.y);
+            draw->AddText({x+1, baseline-13}, IM_COL32_BLACK, box.label.c_str());
+            draw->AddText({x, baseline-14}, color(box.tone), box.label.c_str());
+        }
         for (auto &marker : frame.markers) {
             auto p = pixel(marker.point);
             auto c = color(marker.tone, .65);

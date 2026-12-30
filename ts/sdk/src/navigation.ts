@@ -1,4 +1,4 @@
-import { asMap, integerValue } from "./protocol/parse.js";
+import { asMap, integerValue, parseViewportBoundsValue } from "./protocol/parse.js";
 import type { OpenAxisInteger, RequestMessage, WireMap } from "./protocol/types.js";
 
 /** Return this sentinel when a requested Navigation fact is unavailable. */
@@ -11,12 +11,14 @@ export type AsyncFactResolver = (name: string) => Promise<unknown> | unknown;
 export interface PickResult {
   point?: readonly [number, number, number];
   bounds?: { min: readonly [number, number, number]; max: readonly [number, number, number] };
+  bounds_path?: readonly { bounds: { min: readonly [number, number, number]; max: readonly [number, number, number] } }[];
   /** Application-defined renderer coordinates, not protocol cursor coordinates. Never sent. */
   markerPosition?: readonly [number, number];
 }
 
 /** @internal Strip local metadata before testing availability or encoding a response. */
 export function wireFactValue(name: string, value: unknown): unknown {
+  if (name === "viewport.bounds" && value != null && value !== UNAVAILABLE) return parseViewportBoundsValue(value);
   if (["pick.cursor", "pick.viewport_center", "pick.cursor.selection", "pick.viewport_center.selection"].includes(name) && value !== null && typeof value === "object") {
     const { markerPosition: _, ...hit } = value as Record<string, unknown>;
     return hit.point == null ? UNAVAILABLE : hit;

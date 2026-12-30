@@ -351,7 +351,15 @@
     {
       "name": "object pivot",
       "message": { "type": "object.pivot", "gesture_id": 73, "point": [-1.0, 0.0, 1.0] }
-    }
+    },
+    {"name":"viewport bounds idle","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"client-relative","rect":{"x":-10.5,"y":60,"width":1200,"height":800},"window":{"kind":"wayland-ext-foreign-toplevel","id":"exported-window"}}}},
+    {"name":"viewport bounds scoped","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"client-relative","rect":{"x":-10.5,"y":60,"width":1200,"height":800},"window":{"kind":"wayland-ext-foreign-toplevel","id":"exported-window"}},"gesture_id":7}},
+    {"name":"viewport clear","message":{"type":"viewport.bounds","bounds":null}},
+    {"name":"viewport future coordinate and window namespace","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"future-space","rect":{"x":-10.5,"y":60,"width":1200,"height":800},"window":{"kind":"future-kind","id":"opaque"}}}},
+    {"name":"camera anchor","message":{"type":"camera.pivot","gesture_id":7,"point":[1,2,3],"anchor":[4,5,6]}},
+    {"name":"viewport win32-hwnd maximum ID","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"win32-hwnd","id":"18446744073709551615"}}}},
+    {"name":"viewport x11-xid maximum ID","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"x11-xid","id":"4294967295"}}}},
+    {"name":"viewport macos-window-number maximum ID","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"macos-window-number","id":"4294967295"}}}}
   ],
   "invalid_messages": [
     {"name":"camera_delta_scale_numeric_string","message":{"type":"camera.delta","gesture_id":7,"t":[0,0,0],"r":[0,0,0],"ortho_extent_scale":"1"}},
@@ -2727,7 +2735,31 @@
         "fov": 1,
         "ortho_extent": null
       }
-    }
+    },
+    {"name":"viewport missing bounds","message":{"type":"viewport.bounds"}},
+    {"name":"viewport missing coordinate space","message":{"type":"viewport.bounds","bounds":{"rect":{"x":-10.5,"y":60,"width":1200,"height":800}}}},
+    {"name":"viewport invalid width 0","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"client-relative","rect":{"x":-10.5,"y":60,"width":0,"height":800},"window":{"kind":"wayland-ext-foreign-toplevel","id":"exported-window"}}}},
+    {"name":"viewport invalid width -1","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"client-relative","rect":{"x":-10.5,"y":60,"width":-1,"height":800},"window":{"kind":"wayland-ext-foreign-toplevel","id":"exported-window"}}}},
+    {"name":"viewport invalid width true","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"client-relative","rect":{"x":-10.5,"y":60,"width":true,"height":800},"window":{"kind":"wayland-ext-foreign-toplevel","id":"exported-window"}}}},
+    {"name":"viewport invalid width {\"$number\":\"nan\"}","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"client-relative","rect":{"x":-10.5,"y":60,"width":{"$number":"nan"},"height":800},"window":{"kind":"wayland-ext-foreign-toplevel","id":"exported-window"}}}},
+    {"name":"viewport invalid window","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"client-relative","rect":{"x":-10.5,"y":60,"width":1200,"height":800},"window":{"kind":"x11-xid"}}}},
+    {"name":"viewport invalid gesture","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"client-relative","rect":{"x":-10.5,"y":60,"width":1200,"height":800},"window":{"kind":"wayland-ext-foreign-toplevel","id":"exported-window"}},"gesture_id":-1}},
+    {"name":"camera invalid anchor","message":{"type":"camera.pivot","gesture_id":7,"point":[1,2,3],"anchor":[1,2]}},
+    {"name":"viewport win32-hwnd invalid 0","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"win32-hwnd","id":"0"}}}},
+    {"name":"viewport win32-hwnd invalid 01","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"win32-hwnd","id":"01"}}}},
+    {"name":"viewport win32-hwnd invalid 0x12","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"win32-hwnd","id":"0x12"}}}},
+    {"name":"viewport win32-hwnd invalid -1","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"win32-hwnd","id":"-1"}}}},
+    {"name":"viewport win32-hwnd invalid 18446744073709551616","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"win32-hwnd","id":"18446744073709551616"}}}},
+    {"name":"viewport x11-xid invalid 0","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"x11-xid","id":"0"}}}},
+    {"name":"viewport x11-xid invalid 01","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"x11-xid","id":"01"}}}},
+    {"name":"viewport x11-xid invalid 0x12","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"x11-xid","id":"0x12"}}}},
+    {"name":"viewport x11-xid invalid -1","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"x11-xid","id":"-1"}}}},
+    {"name":"viewport x11-xid invalid 4294967296","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"x11-xid","id":"4294967296"}}}},
+    {"name":"viewport macos-window-number invalid 0","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"macos-window-number","id":"0"}}}},
+    {"name":"viewport macos-window-number invalid 01","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"macos-window-number","id":"01"}}}},
+    {"name":"viewport macos-window-number invalid 0x12","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"macos-window-number","id":"0x12"}}}},
+    {"name":"viewport macos-window-number invalid -1","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"macos-window-number","id":"-1"}}}},
+    {"name":"viewport macos-window-number invalid 4294967296","message":{"type":"viewport.bounds","bounds":{"coordinate_space":"desktop-relative","rect":{"x":0,"y":0,"width":800,"height":600},"window":{"kind":"macos-window-number","id":"4294967296"}}}}
   ],
   "unknown_messages": [
     {

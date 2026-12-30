@@ -28,11 +28,13 @@ namespace OpenAxis.ConformanceTests
                 return;
             }
             CheckApiSurface();
+            _checks += ViewportTests.Run(FixtureDirectory);
             var identity = ProcessIdentity.Current();
             new Target { Pid = identity }.Pack();
             Check(identity.EndsWith(System.Diagnostics.Process.GetCurrentProcess().Id.ToString(System.Globalization.CultureInfo.InvariantCulture)), "current process identity");
             CheckMessageFixtures();
             CheckReleaseFixtures();
+            CheckMarkers();
             ClientContractTests.Run().GetAwaiter().GetResult();
             CheckNavigationQuery();
             CheckGeometryFixtures();
@@ -414,6 +416,32 @@ namespace OpenAxis.ConformanceTests
             value as Dictionary<string, object>
             ?? throw new InvalidDataException("Expected fixture map");
 
+        private static void CheckMarkers()
+        {
+            var fixture = LoadFixture("markers.json");
+            var roles = NavigationMarkerStyles.Unpack(Map(fixture["styles"])).Roles;
+            foreach (var invalid in Cases(fixture,"invalid_messages"))
+                Throws(() => MsgDispatch.Unpack(invalid),"invalid marker envelope");
+            void Bitmap(Dictionary<string,object> test, OpenAxis.Navigation.MarkerStyle style)
+            {
+                var glyph = style.Rasterize(Convert.ToDouble(test["ratio"]));
+                Check(glyph.Width == Convert.ToInt32(test["side"]) && glyph.Height == glyph.Width &&
+                    glyph.LogicalWidth == Convert.ToDouble(test["logical_side"]),"marker dimensions");
+                if (!test.TryGetValue("samples",out var samples)) return;
+                foreach (object[] sample in (object[])samples)
+                {
+                    int offset = 4*(Convert.ToInt32(sample[1])*glyph.Width+Convert.ToInt32(sample[0]));
+                    Check(SemanticallyEqual(glyph.Pixels.Skip(offset).Take(4),sample[2]),"RGBA sample");
+                }
+                glyph.Pixels[0] = 255;
+                Check(style.Rasterize(Convert.ToDouble(test["ratio"])).Pixels[0] == 0,"independent bitmap");
+            }
+            foreach (var entry in Cases(fixture,"bitmaps"))
+                Bitmap(entry,Equals(entry["role"],"anchor") ? OpenAxis.Navigation.MarkerStyle.DefaultAnchor : OpenAxis.Navigation.MarkerStyle.DefaultPivot);
+            Bitmap(Map(fixture["custom_bitmap"]),OpenAxis.Navigation.MarkerStyle.Resolve(roles,"pivot",OpenAxis.Navigation.MarkerStyle.DefaultPivot));
+            foreach (var ratio in (object[])fixture["invalid_pivot_ratios"])
+                if (ratio is not bool) Throws(() => OpenAxis.Navigation.MarkerStyle.DefaultPivot.Rasterize(Convert.ToDouble(ratio)),"invalid pixel ratio");
+        }
         private static void CheckReleaseFixtures()
         {
             var unpack = typeof(OpenAxisClient).GetMethod("Unpack", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;

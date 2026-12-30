@@ -924,5 +924,157 @@
       ],
       "tone": "cursor"
     }
-  ]
+  ],
+  "hierarchy": {
+    "facts": {
+      "model.bounds": {
+        "min": [
+          -10,
+          -10,
+          -10
+        ],
+        "max": [
+          10,
+          10,
+          10
+        ]
+      },
+      "pick.cursor": {
+        "point": [
+          0,
+          0,
+          0
+        ],
+        "bounds": {
+          "min": [
+            -2,
+            -2,
+            -2
+          ],
+          "max": [
+            2,
+            2,
+            2
+          ]
+        },
+        "bounds_path": [
+          {
+            "bounds": {
+              "min": [
+                -1,
+                -1,
+                -1
+              ],
+              "max": [
+                1,
+                1,
+                1
+              ]
+            }
+          },
+          {
+            "bounds": {
+              "min": [
+                -2,
+                -2,
+                -2
+              ],
+              "max": [
+                2,
+                2,
+                2
+              ]
+            }
+          },
+          {
+            "bounds": {
+              "min": [
+                -5,
+                -5,
+                -5
+              ],
+              "max": [
+                5,
+                5,
+                5
+              ]
+            }
+          },
+          {
+            "bounds": {
+              "min": [
+                -10,
+                -10,
+                -10
+              ],
+              "max": [
+                10,
+                10,
+                10
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "boxes": [
+      {
+        "minimum": [
+          -1,
+          -1,
+          -1
+        ],
+        "maximum": [
+          1,
+          1,
+          1
+        ],
+        "label": "0",
+        "tone": "cursor"
+      },
+      {
+        "minimum": [
+          -2,
+          -2,
+          -2
+        ],
+        "maximum": [
+          2,
+          2,
+          2
+        ],
+        "label": "1 · pick bounds",
+        "tone": "cursor"
+      },
+      {
+        "minimum": [
+          -5,
+          -5,
+          -5
+        ],
+        "maximum": [
+          5,
+          5,
+          5
+        ],
+        "label": "2",
+        "tone": "cursor"
+      },
+      {
+        "minimum": [
+          -10,
+          -10,
+          -10
+        ],
+        "maximum": [
+          10,
+          10,
+          10
+        ],
+        "label": "3 · model",
+        "tone": "model"
+      }
+    ],
+    "segment_count": 51
+  }
 }

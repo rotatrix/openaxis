@@ -1,3 +1,4 @@
+import { markerLifecycle, markerReentrancy, markerFallback } from "./marker-session-helper.mjs";
 import { proof, trust } from "./authorization-helper.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -13,6 +14,59 @@ class Socket {
   receive(value) { this.onmessage?.({ data: encode(value) }) }
 }
 globalThis.WebSocket = Socket;
+test("camera feedback failures are logged, passive, and never invoke legacy fallback", async t => {
+  const messages = [];
+  const logger = configureLogging("feedback-failure", { sinks: [(_, message) => messages.push(message)] });
+  t.after(() => logger.close());
+  const { camera, object, socket, output } = await setup(t);
+  camera.showCameraFeedback = async (_, feedback) => { throw Error(feedback ? "update failed" : "cleanup failed") };
+  socket.receive({ type: "camera.pivot", gesture_id: 7, point: [0,0,0], anchor: [1,2,3] });
+  output("camera", 11, 1);
+  await until(() => camera.writes.length === 1);
+  assert.equal(socket.sent.some(m => m.type === "motion_cancel"), false);
+  assert.deepEqual(camera.pivots, []);
+  assert.ok(messages.some(m => m.includes("feedback callback failed") && m.includes("update failed")));
+  socket.receive({ type: "motion_end", gesture_id: 7 });
+  await until(() => messages.some(m => m.includes("feedback cleanup failed") && m.includes("cleanup failed")));
+  await until(() => object.pivots.length > 0);
+  assert.deepEqual(camera.pivots, []);
+  assert.equal(object.pivots.at(-1), undefined);
+});
+test("1.1 async viewport supersedes an awaited capture and retains gesture scope", async t => {
+  const { camera, session, socket } = await setup(t);
+  const gate = deferred(); let calls = 0;
+  const value = width => ({ bounds: { coordinate_space: "client-relative", rect: { x: 0, y: 20, width, height: 600 } } });
+  camera.beginQuery = async () => ({ resolve: async () => { const n = ++calls; if (n === 1) await gate.promise; return value(n * 800) } });
+  session.viewportChanged(); await until(() => calls === 1);
+  session.viewportChanged(); gate.resolve();
+  await until(() => socket.sent.some(m => m.type === "viewport.bounds"));
+  assert.deepEqual(socket.sent.filter(m => m.type === "viewport.bounds"), [{ type: "viewport.bounds", ...value(1600), gesture_id: 7 }]);
+});
+
+test("1.1 async feedback delivers anchor-only changes and clears both markers", async t => {
+  const { camera, socket } = await setup(t);
+  const seen = []; camera.showCameraFeedback = async (_, feedback) => seen.push(feedback);
+  for (const anchor of [[1,2,3], [4,5,6], null]) {
+    const count = seen.length;
+    socket.receive({ type: "camera.pivot", gesture_id: 7, point: [0,0,0], anchor });
+    await until(() => seen.length > count);
+  }
+  assert.deepEqual(seen.map(f => f.anchor), [[1,2,3],[4,5,6],undefined]);
+  assert.equal(camera.pivots.length, 0);
+  socket.receive({ type: "motion_end", gesture_id: 7 }); await until(() => seen.at(-1) === undefined);
+});
+
+test("1.1 gesture replacement retries an awaited viewport capture without stale scope", async t => {
+  const { camera, session, socket } = await setup(t);
+  const gate = deferred(); let calls = 0;
+  camera.beginQuery = async () => ({ resolve: async () => { if (++calls === 1) await gate.promise;
+    return { bounds: { coordinate_space: "client-relative", rect: { x: 0, y: 0, width: 800, height: 600 } } }; } });
+  session.viewportChanged(); await until(() => calls === 1);
+  socket.receive({ type: "motion_start", gesture_id: 8 }); gate.resolve();
+  await until(() => socket.sent.some(m => m.type === "viewport.bounds"));
+  const updates = socket.sent.filter(m => m.type === "viewport.bounds");
+  assert.equal(updates.length, 1); assert.equal(updates[0].gesture_id, undefined);
+});
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise(r => resolve = r); return { promise, resolve } };
 async function until(predicate) {
@@ -42,6 +96,7 @@ async function setup(t, options = {}) {
   socket.readyState = 1; socket.onopen();
   socket.receive({ type: "hello_ack", proto: "openaxis/1.0", server_name: "test" });
   await connected;
+  client.sendCapabilities(["navigation"]);
   t.after(async () => { await session.close(); await client.disconnect() });
   const query = (id = 1,gesture = 7,values = ["camera.pose","object.pose"]) => socket.receive({ type: "request", id, method: "navigation.query", params: { gesture_id: gesture, values } });
   const output = (kind,x,seq,ack,gesture = 7) => socket.receive({ type: `${kind}.pose`, gesture_id: gesture, seq,
@@ -305,4 +360,31 @@ test("async turnaround follows the pose promoted after a slow observation", asyn
   await until(() => reports.length === 1);
   assert.ok(reports[0].includes("turnaround avg 10.0 ms, max 10.0 ms [1 applied]"));
   assert.ok(reports[0].includes("camera: poses 3, coalesced 2, writes 1 ok/0 failed"));
+});
+
+test("styled camera and object markers follow the shared snapshots and captured context", t => markerLifecycle(t, setup));
+test("style refresh can retire the gesture before object delivery and reconnect resets styles", t => markerReentrancy(t, setup));
+test("legacy camera feedback and object point-only fallbacks retain their contracts", t => markerFallback(t, setup));
+
+test("awaited marker renderer holds cleanup and prevents refresh on a retired object target", async t => {
+  const { camera, object, session, socket } = await setup(t);
+  const started = deferred(), release = deferred(), received = [];
+  camera.showNavigationMarkers = async (_context,_target,markers) => {
+    if (markers[0]?.style.outerRadiusPx === 2) {
+      started.resolve(); await release.promise;
+    }
+  };
+  object.showNavigationMarkers = (_context,_target,markers) => received.push(markers);
+  for (const target of ["camera","object"])
+    socket.receive({ type: target + ".pivot", gesture_id:7, point:[4,5,6] });
+  await until(() => received.length === 1);
+  socket.receive({type:"navigation.marker_styles",roles:{pivot:{
+    color:[8,9,10],inner_radius_px:0,outer_radius_px:2,outline_color:[0,0,0],outline_width_px:1,
+  }}});
+  await started.promise;
+  session.contextChanged();
+  assert.equal(received.length, 1);
+  release.resolve();
+  await until(() => received.length === 2);
+  assert.deepEqual(received[1], []);
 });

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { boxLabelPositions } from '../../../ts/sdk/dist/index.js';
 
 // Clip in homogeneous coordinates before dividing by W, including near/far
 // planes. This also handles segments crossing behind a perspective camera.
@@ -74,6 +75,15 @@ export class NavigationDiagnosticOverlay {
     }
     ctx.globalAlpha = .65;
     ctx.font = '12px system-ui'; ctx.textBaseline = 'bottom'; ctx.lineJoin = 'round';
+    const project = point => {
+      const p = new THREE.Vector4(...point, 1).applyMatrix4(this.matrix);
+      if (p.w <= 0 || Math.abs(p.z) > p.w) return;
+      return [(p.x / p.w + 1) * width / 2, (1 - p.y / p.w) * height / 2];
+    };
+    for (const { box, x, y } of boxLabelPositions(frame.boxes, project, [width, height])) {
+      ctx.strokeStyle = '#111'; ctx.lineWidth = 3; ctx.strokeText(box.label, x, y);
+      ctx.fillStyle = this.color(box.tone); ctx.fillText(box.label, x, y);
+    }
     for (const marker of frame.markers) {
       // This integration records NDC samples, so resize does not scale twice.
       const x = this.screenCoordinates === 'pixels' ? marker.point[0] : (marker.point[0] + 1) * width / 2;

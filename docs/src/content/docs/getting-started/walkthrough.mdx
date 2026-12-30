@@ -65,19 +65,22 @@ The entry point attaches after startup and detaches before destroying the window
 | [main.py](/source/python_demo_3d_app/main.py/) | Startup and shutdown |
 
 `MyApplication` exposes `get_camera()`, `set_camera()`, `get_viewport_size()`
-and `set_pivot_marker()` for the integration to call.
+and `replace_navigation_markers()` for the integration to call.
 
 </TabItem>
 <TabItem label="C#">
 
 | Source | Responsibility |
 | --- | --- |
-| [MyApplication.cs](/source/csharp_demo_3d_app/MyApplication.cs/) | Native application API and rendering |
+| [MyApplication.cs](/source/csharp_demo_3d_app/MyApplication.cs/) | Scene, camera, object edit context and marker snapshots |
+| [RaylibWindow.cs](/source/csharp_demo_3d_app/RaylibWindow.cs/) | Window, rendering and host-thread dispatch |
 | [MyOpenAxisIntegration.cs](/source/csharp_demo_3d_app/MyOpenAxisIntegration.cs/) | OpenAxis integration |
 | [Program.cs](/source/csharp_demo_3d_app/Program.cs/) | Startup and shutdown |
 
-`MyApplication` exposes `Camera`, `SetCamera()`, `Viewport` and `ShowPivot()`
-for the integration to call.
+The camera adapter reads `Camera`, applies poses with `SetCamera()` and captures
+`GetViewportBounds()` for queries. The camera and object adapters both call
+`ShowMarkers()` with their captured context and target. An empty list clears
+the markers belonging to that view or edit operation.
 
 </TabItem>
 <TabItem label="TypeScript">
@@ -228,7 +231,7 @@ In `MyNavigationAdapter.applyPose()`, `context` is the captured application and
 </TabItem>
 <TabItem label="C++">
 
-`MyNavigationAdapter` captures the application and tracks whether an edit or reset has invalidated it. Each write checks that the target is still valid and returns success plus the resulting pose. `MyQueryCapture` answers scene questions; the optional observation callback reports later camera movement from native input.
+`MyNavigationAdapter` captures the application and tracks whether an edit or reset has invalidated it. Each write checks that the target is still valid and returns success plus the resulting pose. `MyQueryCapture` answers scene questions. The optional observation callback reports later camera movement from native input. By inheriting `NavigationMarkerRenderer`, the camera adapter also receives the styled pivot and anchor and copies them for its captured generation.
 
 <Code lang="cpp" code={cppSource.slice(cppSource.indexOf('struct MyNavigationAdapter'), cppSource.indexOf('struct MyObjectCapture')).trim()} />
 
@@ -262,7 +265,7 @@ The adapter's `begin_query()` passes its current camera reading to the capture.
 `resolve(name)` returns the requested value, or `UNAVAILABLE` when the demo
 cannot provide it:
 
-<Code lang="python" code={integrationSource.slice(integrationSource.indexOf('class MyQueryCapture:'), integrationSource.indexOf("        if name in ('model.bounds', 'selection.bounds'):")).replace(/        self\.diagnostics = diagnostics\r?\n|        self\.request_id = [^\n]*\n/g, '').replace('def __init__(self, app, camera, diagnostics=None):', 'def __init__(self, app, camera):').trimEnd() + '\n        # Picking and bounds responses omitted.\n        return UNAVAILABLE'} />
+<Code lang="python" code={integrationSource.slice(integrationSource.indexOf('class MyQueryCapture:'), integrationSource.indexOf("        if name == 'model.bounds':")).replace(/        self\.diagnostics = diagnostics\r?\n|        self\.request_id = [^\n]*\n/g, '').replace('def __init__(self, app, camera, diagnostics=None):', 'def __init__(self, app, camera):').trimEnd() + '\n        # Picking and bounds responses omitted.\n        return UNAVAILABLE'} />
 
 <SourceLink file="python_demo_3d_app/integration.py" symbol="MyQueryCapture" />
 

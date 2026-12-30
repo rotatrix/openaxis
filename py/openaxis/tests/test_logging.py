@@ -9,6 +9,12 @@ import pytest
 from openaxis.logging import DiagnosticLog, configure_logging
 
 
+def test_unversioned_logger_does_not_claim_unknown_client_version(tmp_path):
+    log = DiagnosticLog("unversioned", directory=tmp_path)
+    assert "client_version" not in log.path.read_text()
+    log.close()
+
+
 def test_session_header_identifies_sdk_client_and_survives_rotation(tmp_path):
     from openaxis._version import __version__
     log = DiagnosticLog('header-test', directory=tmp_path, client_version='2.3.4', max_bytes=1)

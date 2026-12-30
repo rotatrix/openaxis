@@ -107,12 +107,14 @@ namespace OpenAxis.Client
                 case "motion_end": return MotionEnd.Unpack(d);
                 case "motion_cancel": return MotionCancel.Unpack(d);
                 case "viewport.settled": return new ViewportSettled();
+                case "navigation.marker_styles": return NavigationMarkerStyles.Unpack(d);
                 case "navigation.state": return NavigationState.Unpack(d);
                 case "frame": return Frame.Unpack(d);
                 case "buttons": return Buttons.Unpack(d);
                 case "camera.pose": return CameraPose.Unpack(d);
                 case "camera.delta": return CameraDelta.Unpack(d);
                 case "camera.pivot": return CameraPivot.Unpack(d);
+                case "viewport.bounds": return ViewportBounds.Unpack(d);
                 case "object.pose": return ObjectPose.Unpack(d);
                 case "object.delta": return ObjectDelta.Unpack(d);
                 case "object.pivot": return ObjectPivot.Unpack(d);
@@ -690,20 +692,34 @@ namespace OpenAxis.Client
         };
     }
 
+    public sealed class NavigationMarkerStyles : Msg
+    {
+        public override string Type => "navigation.marker_styles";
+        public Dictionary<string,object> Roles { get; set; } = new();
+        public override Dictionary<string,object> Pack() => new() { ["type"] = Type, ["roles"] = MsgUtil.ToMap(Roles,"roles") };
+        public static NavigationMarkerStyles Unpack(Dictionary<string,object> d) => new() {
+            Roles = MsgUtil.ToMap(MsgUtil.Req(d,"roles","navigation.marker_styles"),"roles")
+        };
+    }
+
     public sealed class CameraPivot : Msg
     {
         public override string Type => "camera.pivot";
         public long GestureId { get; set; }
         public double[] Point { get; set; } = new double[] { 0, 0, 0 };
+        public double[]? Anchor { get; set; }
         public override Dictionary<string, object> Pack()
         {
-            return new Dictionary<string, object>
+            var result = new Dictionary<string, object>
                 { { "type", Type }, { "gesture_id", MsgUtil.LongInteger(GestureId, "camera.pivot.gesture_id") }, { "point", MsgUtil.Vec3(Point, "camera.pivot.point") } };
+            if (Anchor != null) result["anchor"] = MsgUtil.Vec3(Anchor, "camera.pivot.anchor");
+            return result;
         }
         public static CameraPivot Unpack(Dictionary<string, object> d) => new CameraPivot
         {
             GestureId = MsgUtil.LongInteger(MsgUtil.Req(d, "gesture_id", "camera.pivot"), "camera.pivot.gesture_id"),
             Point = MsgUtil.Req3(d, "point", "camera.pivot"),
+            Anchor = d.TryGetValue("anchor", out var anchor) && anchor != null ? MsgUtil.Req3(d, "anchor", "camera.pivot") : null,
         };
     }
 
@@ -785,15 +801,19 @@ namespace OpenAxis.Client
         public override string Type => "object.pivot";
         public long GestureId { get; set; }
         public double[] Point { get; set; } = new double[] { 0, 0, 0 };
+        public double[]? Anchor { get; set; }
         public override Dictionary<string, object> Pack()
         {
-            return new Dictionary<string, object>
+            var result = new Dictionary<string, object>
                 { { "type", Type }, { "gesture_id", MsgUtil.LongInteger(GestureId, "object.pivot.gesture_id") }, { "point", MsgUtil.Vec3(Point, "object.pivot.point") } };
+            if (Anchor != null) result["anchor"] = MsgUtil.Vec3(Anchor, "object.pivot.anchor");
+            return result;
         }
         public static ObjectPivot Unpack(Dictionary<string, object> d) => new ObjectPivot
         {
             GestureId = MsgUtil.LongInteger(MsgUtil.Req(d, "gesture_id", "object.pivot"), "object.pivot.gesture_id"),
             Point = MsgUtil.Req3(d, "point", "object.pivot"),
+            Anchor = d.TryGetValue("anchor", out var anchor) && anchor != null ? MsgUtil.Req3(d, "anchor", "object.pivot") : null,
         };
     }
 

@@ -18,7 +18,7 @@ function setup() {
   const context = {};
   const frame = { context, revision: 1, lines: [{ text: 'Unavailable is not skipped', tone: 'missing' }],
     segments: [{ start: [-1, 0, 0], end: [1, 0, 0], tone: 'model', width: 3, opacity: .35 }],
-    markers: [{ point: [0, 0], tone: 'cursor', label: 'pick.cursor\npick.cursor.selection' }] };
+    boxes: [], markers: [{ point: [0, 0], tone: 'cursor', label: 'pick.cursor\npick.cursor.selection' }] };
   let reads = 0;
   const diagnostics = { enabled: true, revision: 1, presentation() { reads++; return { ...frame }; } };
   const draw = (dpr = 1, now = 0) => overlay.draw(diagnostics, camera, value => value === context, dpr, now);
@@ -107,4 +107,20 @@ test('explicit display state hides stale canvas pixels despite host canvas displ
   s.rect.width = 0;
   s.draw();
   assert.equal(s.overlay.canvas.style.display, 'none');
+});
+
+test('reprojects numbered box labels on camera motion and clips behind-camera boxes', () => {
+  const s = setup();
+  s.frame.boxes = [
+    { minimum: [-1,-1,-1], maximum: [1,1,1], label: '0 · pick bounds', tone: 'cursor' },
+    { minimum: [0,0,20], maximum: [1,1,21], label: 'hidden', tone: 'model' },
+  ];
+  s.draw();
+  const labels = () => s.calls.filter(c => c[0] === 'fillText' && c[1] === '0 · pick bounds');
+  const before = labels()[0];
+  assert.ok(before);
+  s.camera.position.x += 1;
+  s.draw(2);
+  assert.notEqual(labels().at(-1)[2], before[2]);
+  assert.ok(!s.calls.some(c => c[0] === 'fillText' && c[1] === 'hidden'));
 });

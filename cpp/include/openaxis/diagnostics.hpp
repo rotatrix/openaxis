@@ -31,6 +31,17 @@ struct DiagnosticMarker {
     std::array<double, 2> point;
     std::string tone;
 };
+struct DiagnosticBox {
+    Vec3 minimum, maximum;
+    std::string label, tone;
+};
+struct DiagnosticBoxLabel {
+    std::size_t box;
+    double x, y;
+};
+using ProjectPoint = std::function<std::optional<std::array<double, 2>>(Vec3)>;
+std::vector<DiagnosticBoxLabel> box_label_positions(const std::vector<DiagnosticBox> &,
+                                                    const ProjectPoint &, double width, double height);
 struct DiagnosticPresentation {
     std::string context;
     std::vector<DiagnosticLine> lines;
@@ -38,6 +49,7 @@ struct DiagnosticPresentation {
     std::vector<DiagnosticMarker> markers;
     std::uint64_t revision = 0;
     std::optional<double> expires_at;
+    std::vector<DiagnosticBox> boxes;
 };
 struct DiagnosticHistoryEntry {
     double time;
@@ -105,6 +117,7 @@ class NavigationDiagnostics {
     std::map<std::string, Correction> corrections_;
     std::map<std::string, std::string> logged_corrections_;
     std::map<std::string, bool> unknown_;
+    static std::vector<DiagnosticBox> hierarchy_boxes(const Query &);
     void touch() noexcept;
     void log(std::string level, std::string message, bool retain = true);
     void consume(const std::string &, const Value &);

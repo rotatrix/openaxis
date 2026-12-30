@@ -23,15 +23,16 @@ public sealed class MyApplicationScheduler(FrameDispatcher dispatcher) : INaviga
     public void Dispose() { stop.Cancel(); stop.Dispose(); }
 }
 
-public sealed class MyNavigationAdapter(MyApplication app) : INavigationAdapter
+public sealed class MyNavigationAdapter(MyApplication app) : NavigationAdapter, INavigationMarkerRenderer
 {
-    public object? CaptureContext() => app.Alive ? app : null;
-    public bool IsCurrent(object context) => ReferenceEquals(context, app) && app.Alive;
+    public override object? CaptureContext() => app.Alive ? app : null;
+    public override bool IsCurrent(object context) => ReferenceEquals(context, app) && app.Alive;
     public CameraPoseValue? Read(object context) => app.Camera;
-    public INavigationCapture BeginQuery(object context) => new MyQueryCapture(app);
-    public NavigationWriteResult ApplyCamera(object context, CameraPoseValue desired, NavigationState? state, Vec3? pivot)
+    public override INavigationCapture BeginQuery(object context) => new MyQueryCapture(app);
+    public override NavigationWriteResult ApplyCamera(object context, CameraPoseValue desired, NavigationState? state, Vec3? pivot)
     { app.SetCamera(desired); return new NavigationWriteResult(true, app.Camera); }
-    public void ShowPivot(object context, Vec3? point) => app.ShowPivot(point);
+    public void ShowNavigationMarkers(object context, NavigationTarget target, IReadOnlyList<NavigationMarker> markers) =>
+        app.ShowMarkers(context,target,markers);
 }
 
 public sealed class MyQueryCapture : INavigationCapture
@@ -40,11 +41,12 @@ public sealed class MyQueryCapture : INavigationCapture
     readonly CameraPoseValue pose;
     readonly double width, height;
     readonly Point? cursor;
+    readonly ViewportSample? viewport;
     public MyQueryCapture(MyApplication app)
     {
         this.app = app; pose = app.Camera;
         width = Math.Max(1, app.ViewWidth); height = Math.Max(1, app.ViewHeight);
-        cursor = app.Cursor;
+        cursor = app.Cursor; viewport = app.CurrentViewport;
     }
     public CameraPoseValue? InitialCameraObservation() => pose;
     public object? Resolve(string name)
@@ -55,7 +57,8 @@ public sealed class MyQueryCapture : INavigationCapture
             case "camera.pose": return Values.Camera(pose);
             // World units per quarter ball turn in Rotatrix at unit gain.
             case "navigation.translation_scale": return 4.0;
-            case "viewport.aspect": return width / height;
+            case "viewport.bounds": return viewport?.Fact() ?? NavigationQuery.Unavailable;
+            case "viewport.aspect": return viewport?.Rect is ViewportRect r ? r.Width / r.Height : width / height;
             case "viewport.cursor": return cursor is Point p ? new[] { 2 * p.X / width - 1, 1 - 2 * p.Y / height } : NavigationQuery.Unavailable;
             case "model.bounds": return Values.Bounds(app.Bounds());
             case "selection.bounds": return app.Selected >= 0 ? Values.Bounds(app.Bounds(app.Selected)) : NavigationQuery.Unavailable;
@@ -68,7 +71,11 @@ public sealed class MyQueryCapture : INavigationCapture
             {
                 var hit = app.Pick(point, name.EndsWith(".selection"));
                 if (hit != null)
-                    return new Dictionary<string, object> { ["markerPosition"] = new[] { point.X, point.Y }, ["point"] = Values.Vector(hit.Position), ["bounds"] = Values.Bounds(hit.Bounds) };
+                {
+                    var bounds = Values.Bounds(hit.Bounds);
+                    var path = new[] { new Dictionary<string, object> { ["bounds"] = bounds } };
+                    return new Dictionary<string, object> { ["markerPosition"] = new[] { point.X, point.Y }, ["point"] = Values.Vector(hit.Position), ["bounds"] = bounds, ["bounds_path"] = path };
+                }
                 return new Dictionary<string, object> { ["markerPosition"] = new[] { point.X, point.Y } };
             }
         }
@@ -76,7 +83,7 @@ public sealed class MyQueryCapture : INavigationCapture
     }
 }
 
-public sealed class MyObjectAdapter(MyApplication app) : INavigationObjectAdapter
+public sealed class MyObjectAdapter(MyApplication app) : INavigationObjectAdapter, INavigationMarkerRenderer
 {
     public object? CaptureContext() => app.Alive ? app.Operation : null;
     public bool IsCurrent(object context) => app.Alive && ReferenceEquals(context, app.Operation);
@@ -84,7 +91,9 @@ public sealed class MyObjectAdapter(MyApplication app) : INavigationObjectAdapte
     public INavigationObjectCapture BeginQuery(object context) => new MyObjectCapture(Read(context)!.Value, app.Bounds(((MyApplication.Edit)context).Index));
     public ObjectWriteResult ApplyObject(object context, ObjectPoseValue desired, NavigationState? state, Vec3? pivot)
     { app.SetObject(((MyApplication.Edit)context).Index, desired); return new ObjectWriteResult(true, Read(context)); }
-    public void ShowPivot(object context, Vec3? point) => app.ShowObjectPivot(point);
+    public void ShowNavigationMarkers(object context, NavigationTarget target, IReadOnlyList<NavigationMarker> markers) =>
+        app.ShowMarkers(context,target,markers);
+    void INavigationObjectAdapter.ShowPivot(object context, Vec3? point) { }
 }
 
 public sealed class MyObjectCapture(ObjectPoseValue pose, Rect3D bounds) : INavigationObjectCapture
@@ -136,10 +145,11 @@ public sealed class MyOpenAxisIntegration
         fileLog.DebugLogging = debug;
         fileLog.Message += (level, message) => Console.WriteLine($"{level}: {message}");
         diagnostics = new NavigationDiagnostics(contextKey: _ => app) { DebugLogging = debug };
-        session = new NavigationSession(client, adapter, scheduler, observation: adapter.Read,
+        session = new NavigationSession(client, adapter, scheduler, reportsViewportBounds: true, observation: adapter.Read,
             objectAdapter: objects, objectObservation: objects.Read, diagnostics: diagnostics);
         connection = new OpenAxisConnectionManager(client, () => Volatile.Read(ref metadata));
         connection.StateChanged += StatusChanged;
+        app.ViewportChanged = session.ViewportChanged;
         app.CameraChanged = session.NativeCameraChanged;
         app.ObjectChanged = session.NativeObjectChanged;
         app.ContextChanged = () => { session.ContextChanged(); PublishMetadata(); };
@@ -194,7 +204,7 @@ public sealed class MyOpenAxisIntegration
         try { await Task.WhenAll(updates.ToArray()); } catch (Exception error) { Console.WriteLine(error.Message); }
         session.Dispose(); session.Drain();
         scheduler.Dispose(); app.Rendering -= RefreshDiagnostics;
-        app.CameraChanged = app.ObjectChanged = app.ToggleDiagnostics = () => { };
-        app.ShowPivot(null); app.ShowObjectPivot(null); app.SetDiagnostics(null, false); app.SetStatus("OpenAxis detached");
+        app.ViewportChanged = app.CameraChanged = app.ObjectChanged = app.ToggleDiagnostics = () => { };
+        app.ClearMarkers(); app.SetDiagnostics(null, false); app.SetStatus("OpenAxis detached");
     }
 }

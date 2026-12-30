@@ -18,7 +18,12 @@ struct MyNavigationContext {
 struct MyQueryCapture : NavigationCapture {
     MyApplication &app;
     Pose initial;
-    explicit MyQueryCapture(MyApplication &application) : app(application), initial(app.camera) {}
+    ViewportSample viewport_bounds;
+    Value aspect;
+    explicit MyQueryCapture(MyApplication &application) : app(application), initial(app.camera), viewport_bounds(app.viewport_bounds),
+        aspect(app.height > 0 ? Value(double(app.width) / app.height) : Value{}) {
+        if (auto r = viewport_bounds.rect()) aspect = r->width / r->height;
+    }
     std::optional<Pose> initial_observation() override { return initial; }
     Value resolve(const std::string &name) override {
         if (name == "camera.pose") return pose_value(initial);
@@ -28,8 +33,8 @@ struct MyQueryCapture : NavigationCapture {
             return "cpp-demo-scene";
         if (name == "world.orientation")
             return {{"forward", {0, 0, -1}}, {"up", {0, 1, 0}}, {"handedness", "right"}};
-        if (name == "viewport.aspect" && app.height > 0)
-            return double(app.width) / app.height;
+        if (name == "viewport.bounds") return viewport_bounds.fact();
+        if (name == "viewport.aspect") return aspect;
         if (name == "viewport.cursor" && app.width > 0 && app.height > 0 && app.cursor_x >= 0 &&
             app.cursor_x <= app.width && app.cursor_y >= 0 && app.cursor_y <= app.height)
             return {{"x", 2 * app.cursor_x / app.width - 1},
@@ -55,6 +60,7 @@ struct MyQueryCapture : NavigationCapture {
                 Value v = {{"point", vector_value(hit->point)}, {"markerPosition", {x, y}}};
                 v["bounds"] = hit->object >= 0 ? app.bounds(hit->object).value()
                                                : app.ground_bounds().value();
+                v["bounds_path"] = Value::array({{{"bounds", v["bounds"]}}});
                 return v;
             }
             return Value{{"markerPosition", {x, y}}};
@@ -63,7 +69,7 @@ struct MyQueryCapture : NavigationCapture {
     }
 };
 
-struct MyNavigationAdapter : NavigationAdapter {
+struct MyNavigationAdapter : NavigationAdapter, NavigationMarkerRenderer {
     MyApplication &app;
     explicit MyNavigationAdapter(MyApplication &application) : app(application) {}
     NavigationContext capture_context() override {
@@ -88,10 +94,12 @@ struct MyNavigationAdapter : NavigationAdapter {
         app.camera = pose;
         return {true, app.camera};
     }
-    void show_pivot(const NavigationContext &context, std::optional<Vec3> point) override {
-        if (point && !is_current(context)) return;
-        app.pivot = point;
-        if (point) app.target = *point;
+    void show_navigation_markers(const NavigationContext &context, NavigationTarget,
+                                 const std::vector<NavigationMarker> &markers) override {
+        const auto &captured = std::any_cast<const MyNavigationContext &>(context);
+        if (markers.empty() ? app.camera_markers.generation != captured.generation : !is_current(context)) return;
+        app.camera_markers = {captured.generation, -1, markers};
+        if (!markers.empty()) app.target = markers.front().point;
     }
 };
 
@@ -108,7 +116,7 @@ struct MyObjectCapture : NavigationCapture {
     std::optional<Pose> initial_observation() override { return initial; }
 };
 
-struct MyObjectAdapter : NavigationObjectAdapter {
+struct MyObjectAdapter : NavigationObjectAdapter, NavigationMarkerRenderer {
     MyApplication &app;
     explicit MyObjectAdapter(MyApplication &application) : app(application) {}
     NavigationContext capture_context() override {
@@ -135,8 +143,13 @@ struct MyObjectAdapter : NavigationObjectAdapter {
         target.pose = pose;
         return {true, target.pose};
     }
-    void show_pivot(const NavigationContext &context, std::optional<Vec3> point) override {
-        if (!point || is_current(context)) app.object_pivot = point;
+    void show_navigation_markers(const NavigationContext &context, NavigationTarget,
+                                 const std::vector<NavigationMarker> &markers) override {
+        const auto &captured = std::any_cast<const MyNavigationContext &>(context);
+        if (markers.empty()) {
+            if (app.object_markers.generation != captured.generation || app.object_markers.object != captured.object) return;
+        } else if (!is_current(context)) return;
+        app.object_markers = {captured.generation, captured.object, markers};
     }
 };
 
@@ -168,6 +181,7 @@ struct MyOpenAxisIntegration {
               return options;
           }()), connection(client, {[this] { return metadata; }}) {
         NavigationOptions options;
+        options.reports_viewport_bounds = true;
         options.scheduler = &scheduler;
         options.object_adapter = &objects;
         options.observation = [this](const NavigationContext &context) { return adapter.read_camera(context); };

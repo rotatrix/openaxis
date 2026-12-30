@@ -23,8 +23,10 @@ struct NavigationPose : Pose {
 };
 struct CameraPose : NavigationPose {};
 struct ObjectPose : NavigationPose {};
-struct CameraPivot { std::int64_t gesture_id; Vec3 point; };
-struct ObjectPivot { std::int64_t gesture_id; Vec3 point; };
+struct CameraPivot { std::int64_t gesture_id; Vec3 point; std::optional<Vec3> anchor{}; };
+struct ViewportBounds { Value bounds = nullptr; std::optional<std::int64_t> gesture_id{}; };
+struct ObjectPivot { std::int64_t gesture_id; Vec3 point; std::optional<Vec3> anchor{}; };
+struct NavigationMarkerStyles { Value roles = Value::object(); };
 struct CameraNavigationState {
     std::string mode;
     std::optional<bool> lock_roll, lock_translation_plane;
@@ -50,10 +52,23 @@ template <class T> Value pose_message_value(const T &v, const char *type) {
 inline Value message_value(const CameraPose &v) { return pose_message_value(v, "camera.pose"); }
 inline Value message_value(const ObjectPose &v) { return pose_message_value(v, "object.pose"); }
 inline Value message_value(const CameraPivot &v) {
-    return {{"type", "camera.pivot"}, {"gesture_id", v.gesture_id}, {"point", vector_value(v.point)}};
+    Value result = {{"type", "camera.pivot"}, {"gesture_id", v.gesture_id}, {"point", vector_value(v.point)}};
+    if (v.anchor) result["anchor"] = vector_value(*v.anchor);
+    return result;
+}
+inline Value message_value(const ViewportBounds &v) {
+    auto result = viewport_bounds_value({{"bounds", v.bounds}});
+    result["type"] = "viewport.bounds";
+    if (v.gesture_id) result["gesture_id"] = *v.gesture_id;
+    return result;
 }
 inline Value message_value(const ObjectPivot &v) {
-    return {{"type", "object.pivot"}, {"gesture_id", v.gesture_id}, {"point", vector_value(v.point)}};
+    Value result = {{"type", "object.pivot"}, {"gesture_id", v.gesture_id}, {"point", vector_value(v.point)}};
+    if (v.anchor) result["anchor"] = vector_value(*v.anchor);
+    return result;
+}
+inline Value message_value(const NavigationMarkerStyles &v) {
+    return {{"type", "navigation.marker_styles"}, {"roles", v.roles}};
 }
 inline Value message_value(const NavigationState &v) {
     Value result = {{"type", "navigation.state"}, {"gesture_id", v.gesture_id}};

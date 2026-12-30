@@ -1,5 +1,10 @@
 {
   "version": 1,
+  "client_metadata": {
+    "client_name": "Plugin \"diagnostics\"",
+    "client_version": "2.3.4",
+    "target": { "app": "CAD", "app_version": "2027.1" }
+  },
   "records": [
     {
       "level": "INFO",

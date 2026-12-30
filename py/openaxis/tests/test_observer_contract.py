@@ -34,6 +34,7 @@ class SyncObserverTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_query_keeps_identity(self):
         events = []
         self.setup_session(observer=lambda event, **values: events.append((event, values)))
+        await self.flush()
         self.adapter.on_fact = lambda: setattr(self.adapter, 'context', object())
         self.query(gesture=None)
         await self.flush()

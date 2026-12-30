@@ -27,6 +27,7 @@ results and manual or physical-device checks distinct.
 | Orbit, pan and zoom in perspective and orthographic views | Correct direction and scale; no drift or flicker |
 | Landscape, portrait, resized and split views | Aspect, picks and overlays agree with the drawable viewport |
 | Native mouse/controller input during a gesture, including release | Movement stays continuous; no final jump |
+| Native orbit and preset views after repeated off-center navigation and close zoom, where supported | Camera writes preserve the requested view; native controls use the intended orbit centre without accumulated drift. See [native orbit behavior](/guide/concurrent-input/#preserving-native-orbit-behavior); record limitations when target state is not exposed. |
 | Close/replace target, disconnect, reload and unload | No stale writes, leftover graphics or duplicate handlers |
 | Picking, if supported | Cursor outside viewport misses; center and selected-geometry picks work independently |
 | Object manipulation, if supported | Stable target; native accept/cancel and undo behave correctly |

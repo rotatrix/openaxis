@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import product
 import math
+import logging
 import time
 
 from .navigation import UNAVAILABLE, _wire_fact_value
@@ -48,6 +49,14 @@ class DiagnosticMarker:
 
 
 @dataclass(frozen=True)
+class DiagnosticBox:
+    minimum: tuple
+    maximum: tuple
+    label: str
+    tone: str
+
+
+@dataclass(frozen=True)
 class DiagnosticPresentation:
     context: object
     lines: tuple = ()
@@ -55,6 +64,7 @@ class DiagnosticPresentation:
     markers: tuple = ()
     revision: int = 0
     expires_at: float | None = None
+    boxes: tuple = ()  # Labeled world bounds; their outlines are already in segments.
 
 
 @dataclass
@@ -114,6 +124,73 @@ def _cross(point, radius, tone):
         yield DiagnosticSegment(tuple(a),tuple(b),tone,1,.35)
 
 
+def box_label_positions(boxes, project, size):
+    """Place labels on visible corners, in the renderer's top-left pixel space."""
+    placed = []
+    width, height = size
+
+    def visible(point):
+        return point is not None and 0 <= point[0] < width and 0 <= point[1] < height
+
+    for box in boxes:
+        corners = product(*zip(box.minimum, box.maximum))
+        pixels = [p for corner in corners if visible(p := project(corner))]
+        if pixels:
+            pixel = max(pixels, key=lambda p: (p[1], p[0]))
+        else:
+            center = tuple((a+b)/2 for a, b in zip(box.minimum, box.maximum))
+            pixel = project(center)
+            if not visible(pixel):
+                continue
+        label_width = 8 * len(box.label)
+        x = max(4, min(pixel[0]+6, width-label_width-4))
+        y = max(16, min(pixel[1]+14, height-4))
+        while y >= 31 and any(x < px+pw and px < x+label_width and abs(y-py) < 15
+                              for px, py, pw in placed):
+            y -= 15
+        placed.append((x, y, label_width))
+        yield box, x, y
+
+
+def _hierarchy_boxes(facts):
+    paths = {}
+    for name, (value, _, _) in facts.items():
+        if not name.startswith('pick.') or not isinstance(value, dict):
+            continue
+        path = value.get('bounds_path')
+        if isinstance(path, (list, tuple)):
+            entries = tuple((i, bounds) for i, entry in enumerate(path)
+                            if isinstance(entry, dict) and (bounds := _bounds(entry.get('bounds'))))
+            if entries:
+                paths[name] = entries
+    if not paths:
+        return ()
+
+    # Preserve wire indexes, including equal-sized ancestors. Distinct paths
+    # need source names because their indexes have independent meanings.
+    qualified = len(set(paths.values())) > 1
+    grouped = {}
+
+    def add(bounds, label, tone, named=False):
+        labels, color = grouped.setdefault(bounds, ([], tone))
+        if label not in labels:
+            labels.append(label)
+        grouped[bounds] = (labels, tone if named else color)
+
+    for name, entries in paths.items():
+        for index, bounds in entries:
+            add(bounds, f'{name}[{index}]' if qualified else str(index), _tone(name))
+    for name, (value, _, _) in facts.items():
+        if isinstance(value, dict) and (bounds := _bounds(value.get('bounds'))):
+            label = f'{name} bounds' if qualified else 'pick bounds' if name.startswith('pick.') else name
+            add(bounds, label, _tone(name))
+    for name, (value, _, _) in facts.items():
+        if bounds := _bounds(value):
+            add(bounds, name.removesuffix('.bounds'), _tone(name), named=True)
+    return tuple(DiagnosticBox(low, high, ' · '.join(labels), tone)
+                 for (low, high), (labels, tone) in grouped.items())
+
+
 class NavigationDiagnostics:
     """Optional session consumer. Logging remains independent of overlay capture.
 
@@ -153,7 +230,7 @@ class NavigationDiagnostics:
             if self.on_changed is not None:
                 self.on_changed()
         except Exception:
-            pass  # Diagnostic redraw failures must not interrupt navigation.
+            logging.getLogger("openaxis").exception("Navigation diagnostic redraw callback failed")
 
     def bind(self, comparison, object_comparison=None):
         self._comparison, self._object_comparison = comparison, object_comparison or compare_object
@@ -204,9 +281,7 @@ class NavigationDiagnostics:
         try:
             self._observe(event, v)
         except Exception:
-            # Diagnostics are best-effort. Native/session errors have their own
-            # evidence; a broken diagnostic sink must not become one of them.
-            pass
+            logging.getLogger("openaxis").exception("Navigation diagnostic collection failed")
 
     def _observe(self, event, v):
         query = v.get('query')
@@ -251,7 +326,7 @@ class NavigationDiagnostics:
             try:
                 self.log(level,message)
             except Exception:
-                pass
+                logging.getLogger("openaxis").exception("Navigation diagnostic log callback failed")
         if not self.enabled:
             return
         if message and event not in ('fact','camera_write','object_write'):
@@ -305,6 +380,7 @@ class NavigationDiagnostics:
         if not self.enabled:
             return DiagnosticPresentation(None,revision=self.revision)
         lines,segments,markers = [],[],[]
+        boxes = ()
         q = self.query
         if q and q.context == self.context:
             lines.append(DiagnosticLine(f'Navigation diagnostics | gesture {q.gesture_id} | query {q.request_id} | {q.duration_ms:.1f} ms'))
@@ -325,6 +401,7 @@ class NavigationDiagnostics:
                 if bounds:
                     scale = max(.0001,math.dist(*bounds)*.1)
                     break
+            boxes = _hierarchy_boxes(q.facts)
             for name,(value,_,_) in q.facts.items():
                 tone = _tone(name)
                 if name == 'world.orientation' and isinstance(value,dict):
@@ -357,13 +434,15 @@ class NavigationDiagnostics:
                                     segments.append(DiagnosticSegment(start,end,'sketch',1))
                             segments.append(DiagnosticSegment(origin,tuple(o+scale*n for o,n in zip(origin,normal)),'target',2))
                 bounds = _bounds(value)
-                if bounds:
+                if bounds and not boxes:
                     segments.extend(_box(bounds,tone))
                 point = _point(value) if name in ('camera.view_target','scene.cursor') else _point(value.get('point')) if isinstance(value,dict) else None
                 if point:
                     segments.extend(_cross(point,scale*.08,tone))
-                if isinstance(value,dict) and (bounds := _bounds(value.get('bounds'))):
+                if not boxes and isinstance(value,dict) and (bounds := _bounds(value.get('bounds'))):
                     segments.extend(_box(bounds,tone))
+            for box in boxes:
+                segments.extend(_box((box.minimum, box.maximum), box.tone))
             for name,(screen,ray) in q.picks.items():
                 if screen is not None:
                     markers.append(DiagnosticMarker(name,tuple(screen),_tone(name)))
@@ -383,4 +462,4 @@ class NavigationDiagnostics:
             grouped.setdefault((marker.point,marker.tone),[]).append(marker.label)
         markers = [DiagnosticMarker('\n'.join(labels),point,tone)
                    for (point,tone),labels in grouped.items()]
-        return DiagnosticPresentation(self.context,tuple(lines),tuple(segments),tuple(markers),self.revision,min(expiries) if expiries else None)
+        return DiagnosticPresentation(self.context,tuple(lines),tuple(segments),tuple(markers),self.revision,min(expiries) if expiries else None,boxes)

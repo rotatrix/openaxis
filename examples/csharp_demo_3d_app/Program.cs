@@ -18,7 +18,9 @@ internal static class Program
             int frames = 0;
             while (!Raylib.WindowShouldClose())
             {
-                app.PollInput(); app.Tick(); app.Draw();
+                app.PollInput(); app.Tick();
+                if (args.Contains("--screenshot") && frames == 0) DemoTests.PrepareScreenshot(app);
+                app.Draw();
                 if (args.Contains("--screenshot") && ++frames == 5)
                 { Raylib.TakeScreenshot("csharp-raylib-preview.png"); break; }
             }

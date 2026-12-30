@@ -3,7 +3,10 @@ import { asMap, integerValue, parseMessage, ProtocolValidationError } from "./pa
 
 // MessagePack decoding erases the distinction between integer and float tags.
 // Retain field offsets so the protocol's integer fields can enforce wire types.
-function fieldOffsets(bytes: Uint8Array): Map<string, number> {
+const markerRoles = ["pivot", "anchor", "rail_target"] as const;
+const integerTag = (tag: number) => tag <= 0x7f || tag >= 0xe0 || (tag >= 0xcc && tag <= 0xd3);
+
+function fieldOffsets(bytes: Uint8Array, invalidColors: Set<string>): Map<string, number> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const fields = new Map<string, number>();
   let pos = 0;
@@ -30,7 +33,10 @@ function fieldOffsets(bytes: Uint8Array): Map<string, number> {
       const length = uint(size);
       pos += length + (tag >= 0xc7 && tag <= 0xc9 ? 1 : 0); return;
     } else throw new ProtocolValidationError("Invalid MessagePack tag");
-    for (let i = 0; i < array; i++) walk(depth + 1);
+    for (let i = 0; i < array; i++) {
+      if (depth === 3 && path && !integerTag(bytes[pos]!)) invalidColors.add(path);
+      walk(depth + 1);
+    }
     for (let i = 0; i < map; i++) {
       const start = pos; walk(depth + 1);
       const key = path === undefined ? undefined : decode(bytes.subarray(start, pos));
@@ -39,7 +45,11 @@ function fieldOffsets(bytes: Uint8Array): Map<string, number> {
       // named "params.gesture_id" must not shadow the nested query field.
       if (child !== undefined && (path === "params." ? key === "gesture_id" :
           ["id", "gesture_id", "seq", "t_us", "delta_id", "applied_delta_id", "buttons"].includes(String(key)))) fields.set(child, pos);
-      walk(depth + 1, child === "params" ? "params." : undefined);
+      let next: string | undefined;
+      if (depth === 0 && (key === "params" || key === "roles")) next = key + ".";
+      if (path === "roles." && markerRoles.some(role => role === key)) next = child + ".";
+      if (depth === 2 && path?.startsWith("roles.") && (key === "color" || key === "outline_color")) next = path;
+      walk(depth + 1, next);
     }
   };
   walk(0, "");
@@ -58,13 +68,13 @@ const integerFields: Record<string, readonly string[]> = {
 /** Decode one binary message, preserving the wire distinction for integer fields. */
 export function decodeMessage(bytes: Uint8Array): ReturnType<typeof parseMessage> {
   if (bytes.length > 1024 * 1024) throw new ProtocolValidationError("Message exceeds 1 MiB");
-  const offsets = fieldOffsets(bytes);
+  const invalidColors = new Set<string>();
+  const offsets = fieldOffsets(bytes, invalidColors);
   const raw = asMap(decode(bytes), "message");
   const encodedInteger = (field: string): boolean => {
     const offset = offsets.get(field);
     if (offset === undefined) return false;
-    const tag = bytes[offset]!;
-    return tag <= 0x7f || tag >= 0xe0 || (tag >= 0xcc && tag <= 0xd3);
+    return integerTag(bytes[offset]!);
   };
   try {
     const type = String(raw.type);
@@ -73,7 +83,14 @@ export function decodeMessage(bytes: Uint8Array): ReturnType<typeof parseMessage
     for (const field of fields) {
       if (offsets.has(field) && !encodedInteger(field)) throw new ProtocolValidationError(`${field} must use a MessagePack integer`);
     }
-    return parseMessage(raw);
+    const message = parseMessage(raw);
+    if (message.type === "navigation.marker_styles" && invalidColors.size) {
+      // JavaScript cannot retain an integral float's wire type after decoding.
+      // Replace only malformed roles with the protocol's missing-role fallback.
+      const roles = asMap(message.roles);
+      for (const role of markerRoles) if (invalidColors.has(`roles.${role}.`)) delete roles[role];
+    }
+    return message;
   } catch (error) {
     if (error instanceof ProtocolValidationError && raw.type === "request" && encodedInteger("id")) {
       try { error.requestId = integerValue(raw.id, "request.id") } catch { /* unusable correlation */ }

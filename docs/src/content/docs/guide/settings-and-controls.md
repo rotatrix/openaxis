@@ -44,7 +44,7 @@ or a bindable command. Draw diagnostic text and graphics directly in the
 viewport; use a small companion panel only for information the host cannot draw
 there. The [diagnostic rendering contract](/reference/diagnostic-rendering/)
 describes the presentation. Visibility does not change logging, and normal
-[pivot markers](/recommendations/pivot-appearance/) remain independent of it.
+[pivot markers](/guide/navigation-markers/) remain independent of it.
 
 ## Navigation preferences
 

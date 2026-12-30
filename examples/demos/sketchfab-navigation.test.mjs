@@ -226,3 +226,23 @@ test('world rays and pivot overlay agree after camera roll and depth travel', ()
   assert.ok(Math.abs(projected.x-screen.x)<1e-10);assert.ok(Math.abs(projected.y-screen.y)<1e-10);
   assert.equal(pivotScreen(c,Math.PI/3,1.8,c.eye.toArray()),undefined);
 });
+
+
+test('camera markers replace their bound context and ignore late old clears', () => {
+  const context = {}, delivered = [];
+  let current = context;
+  const host = createSketchfabNavigation({ current: () => current, available: () => true,
+    aspect: () => 1, unavailable: UNAVAILABLE, onMarkers: value => delivered.push(value) });
+  const markers = [{ role: 'pivot', point: [0,0,0] }, { role: 'anchor', point: [1,0,0] }];
+  host.adapter.showNavigationMarkers(context, 'camera', markers);
+  assert.equal(delivered[0], markers);
+  current = {};
+  host.adapter.showNavigationMarkers(context, 'camera', markers);
+  host.adapter.showNavigationMarkers(current, 'object', []);
+  assert.equal(delivered.length, 1);
+  host.adapter.showNavigationMarkers(current, 'camera', markers);
+  host.adapter.showNavigationMarkers(context, 'camera', []);
+  assert.equal(delivered.at(-1), markers);
+  host.adapter.showNavigationMarkers(current, 'camera', []);
+  assert.deepEqual(delivered.at(-1), []);
+});

@@ -114,6 +114,86 @@ class Adapter:
 
 
 class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_viewport_updates_coalesce_without_authorizing_pose(self):
+        self.setup_session()
+        value = {"bounds": {"coordinate_space": "client-relative", "rect": {"x": 4, "y": 20, "width": 800, "height": 600}}}
+        begin = self.adapter.begin_query
+        def capture(context):
+            result = begin(context)
+            resolve = result.resolve
+            result.resolve = lambda name: value if name == "viewport.bounds" else resolve(name)
+            return result
+        self.adapter.begin_query = capture
+        await self.flush()
+        updates = lambda: [m for m in self.socket.messages if m["type"] == "viewport.bounds"]
+        self.assertEqual(updates(), [{"type": "viewport.bounds", **value}])
+        self.client._dispatch_message(MotionStart(gesture_id=7))
+        self.session.viewport_changed()
+        self.session.viewport_changed()
+        await self.flush()
+        self.client._dispatch_message(pose(11, 1))
+        await self.flush()
+        self.assertEqual(self.adapter.writes, [])
+        self.query()
+        await self.flush()
+        self.session.viewport_changed()
+        self.session.viewport_changed()
+        await self.flush()
+        self.assertEqual(len(updates()), 3)
+        self.assertEqual(updates()[-1]["gesture_id"], 7)
+        value = UNAVAILABLE
+        self.session.viewport_changed()
+        await self.flush()
+        self.assertEqual(updates()[-1], {"type": "viewport.bounds", "bounds": None, "gesture_id": 7})
+        self.session.close()
+        await self.flush()
+
+    async def test_camera_feedback_precedence_anchor_changes_and_cleanup(self):
+        await self.ready()
+        seen = []
+        self.adapter.show_navigation_markers = lambda context, target, markers: seen.append(markers)
+        for anchor in ((1, 2, 3), (4, 5, 6), None):
+            self.client._dispatch_message(CameraPivot(gesture_id=7, point=(0, 0, 0), anchor=anchor))
+            await self.flush()
+        self.assertEqual([m[1].point if len(m) == 2 else None for m in seen], [(1, 2, 3), (4, 5, 6), None])
+        self.assertEqual(self.adapter.pivots, [])
+        self.client._dispatch_message(MotionEnd(gesture_id=7))
+        await self.flush()
+        self.assertEqual(seen[-1], ())
+        self.session.close()
+
+    async def test_resize_before_queued_reply_sends_omits_stale_bounds(self):
+        def observe(event, **values):
+            if event == "query_completed": self.session.viewport_changed()
+        await self.ready(observer=observe)
+        value = {"bounds": {"coordinate_space": "client-relative", "rect": {"x": 0, "y": 0, "width": 800, "height": 600}}}
+        class Capture:
+            def resolve(capture, name): return value
+        self.adapter.begin_query = lambda context: Capture()
+        self.query(request=9, values=["viewport.bounds"], first=["viewport.bounds"])
+        await self.flush()
+        self.assertEqual(next(m["result"] for m in self.socket.messages if m.get("id") == 9), {"values": {}, "first": None})
+        self.session.close()
+
+    async def test_resize_during_query_omits_stale_viewport_first_and_value(self):
+        await self.ready()
+        value = {"bounds": {"coordinate_space": "desktop-relative", "rect": {"x": 0, "y": 0, "width": 800, "height": 600}}}
+        class Capture:
+            changed = False
+            def resolve(capture, name):
+                if not capture.changed:
+                    capture.changed = True
+                    self.session.viewport_changed()
+                return value
+        capture = Capture()
+        self.adapter.begin_query = lambda context: capture
+        self.query(request=9, values=["viewport.bounds"], first=["viewport.bounds"])
+        await self.flush()
+        result = next(m["result"] for m in self.socket.messages if m.get("id") == 9)
+        self.assertEqual(result, {"values": {}, "first": None})
+        self.assertEqual([m for m in self.socket.messages if m["type"] == "viewport.bounds"][-1]["bounds"], value["bounds"])
+        self.session.close()
+
     async def test_shared_coordinator_traces(self):
         fixture = json.loads((Path(__file__).resolve().parents[3] / "fixtures/openaxis-1.0/coordinator.json").read_text(encoding="utf-8"))
         fixture['scenarios'] += json.loads((Path(__file__).resolve().parents[3] / 'fixtures/openaxis-1.0/performance.json').read_text())['scenarios']
@@ -311,7 +391,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.scheduler.queue), 1)
         await self.flush()
         self.assertEqual(self.adapter.writes, [29])
-        self.assertEqual(self.adapter.facts, ["camera.pose", "missing", "pick.cursor"])
+        self.assertEqual(self.adapter.facts, ["viewport.bounds", "camera.pose", "missing", "pick.cursor"])
         self.assertEqual(self.socket.messages[0]["result"]["first"]["name"], "pick.cursor")
 
     async def test_transport_thread_never_calls_host(self):
@@ -342,6 +422,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_context_changes_during_query_cancel_and_reply_once(self):
         self.setup_session()
+        await self.flush()  # Complete the connection's independent viewport probe.
         self.client._dispatch_message(MotionStart(gesture_id=7))
         self.adapter.on_fact = lambda: setattr(self.adapter, "context", object())
         self.query()
@@ -530,7 +611,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         replacement = Socket()
         self.client._ws = replacement
         self.client._send_lock.release()
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(ConnectionError):
             await task
         self.assertEqual(replacement.messages, [])
 

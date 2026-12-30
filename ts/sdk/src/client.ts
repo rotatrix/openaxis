@@ -1,3 +1,4 @@
+import { ConnectionRetiredError } from "./connection-retired.js";
 import { emitDiagnosticLog } from "./logging.js";
 import { SDK_VERSION } from "./version.js";
 import { verify, nativeRuntime, VerificationError, remoteFailure, roots } from "./verify.js";
@@ -16,6 +17,7 @@ import {
   type ErrorMessage,
   type FrameMessage,
   type NavigationStateMessage,
+  type NavigationMarkerStylesMessage,
   type ObjectDeltaMessage,
   type ObjectPivotMessage,
   type ObjectPoseMessage,
@@ -56,6 +58,7 @@ export interface OpenAxisListener {
   onButtons?(buttons: number): void;
   onMotionStart?(gestureId: OpenAxisInteger): void;
   onMotionEnd?(gestureId: OpenAxisInteger): void;
+  onNavigationMarkerStyles?(styles: NavigationMarkerStylesMessage): void;
   onNavigationState?(state: NavigationStateMessage): void;
   onCameraPose?(pose: CameraPoseMessage): void;
   onCameraPivot?(pivot: CameraPivotMessage): void;
@@ -88,6 +91,10 @@ interface PendingRequest {
 type Projection = { fov: number; orthoExtent?: never } | { fov?: never; orthoExtent: number };
 
 export class OpenAxisClient {
+  /** @internal Current connection snapshot for a session attached after the initial advertisement. */
+  get markerStyles(): NavigationMarkerStylesMessage | undefined { return this.currentMarkerStyles && structuredClone(this.currentMarkerStyles) }
+  private currentMarkerStyles?: NavigationMarkerStylesMessage;
+  private navigationAdvertised = false;
   private socket: WebSocket | null = null;
   private connectionState = ConnectionState.Disconnected;
   private readonly listeners = new Set<OpenAxisListener>();
@@ -147,12 +154,18 @@ export class OpenAxisClient {
   /** Sender bound to this connection, never a later reconnect. */
   captureNavigationSender(): (message: StandardMessage) => void {
     const socket = this.socket;
-    if (!socket || this.state !== ConnectionState.Connected) throw new Error("OpenAxis client is not connected");
+    if (!socket || this.state !== ConnectionState.Connected) throw new ConnectionRetiredError("OpenAxis client is not connected");
     return message => {
-      if(this.verificationExpired()) { void this.disconnect(); throw new VerificationError("expired") }
-      if (socket !== this.socket || socket.readyState !== OPEN || this.state !== ConnectionState.Connected) throw new Error("Navigation connection retired");
-      socket.send(encode(packMessage(message)));
-      this.lastSendAt = Date.now();
+      const payload = encode(packMessage(message));
+      if (socket !== this.socket || socket.readyState !== OPEN || this.state !== ConnectionState.Connected) throw new ConnectionRetiredError("Navigation connection retired");
+      if (this.verificationExpired()) throw new ConnectionRetiredError("OpenAxis verification expired");
+      try { socket.send(payload) }
+      catch (error) {
+        if (socket.readyState !== OPEN || (error instanceof DOMException && error.name === "InvalidStateError"))
+          throw new ConnectionRetiredError("Navigation connection retired", { cause: error });
+        throw error;
+      }
+      this.messageSent(message);
     };
   }
 
@@ -160,6 +173,8 @@ export class OpenAxisClient {
     if (this.connectionState !== ConnectionState.Disconnected) throw new Error(`Cannot connect from state: ${this.connectionState}`);
     this.setState(ConnectionState.Connecting);
     try {
+      const hello = { type: "hello" as const, proto: PROTO_VERSION, client_name: this.clientName, sdk: { name: "openaxis-typescript", version: SDK_VERSION }, ...(this.clientVersion !== undefined ? { client_version: this.clientVersion } : {}), ...(this.target ? { target: { ...this.target } } : {}) };
+      emitDiagnosticLog("info", `OpenAxis client metadata: ${JSON.stringify(hello)}`);
       const socket = new WebSocket(this.url);
       socket.binaryType = "arraybuffer";
       this.socket = socket;
@@ -175,7 +190,7 @@ export class OpenAxisClient {
         const timeout = setTimeout(() => finish(new Error("Timed out waiting for hello_ack")), this.handshakeTimeoutMs);
         this.handshakeReject = finish;
         socket.onopen = () => {
-          try { this.sendRaw({ type: "hello", proto: PROTO_VERSION, client_name: this.clientName, sdk: { name: "openaxis-typescript", version: SDK_VERSION }, ...(this.clientVersion !== undefined ? { client_version: this.clientVersion } : {}), ...(this.target ? { target: this.target } : {}) }) }
+          try { this.sendRaw(hello) }
           catch (error) { finish(error) }
         };
         socket.onerror = () => finish(new Error("WebSocket error during OpenAxis handshake"));
@@ -227,9 +242,9 @@ export class OpenAxisClient {
         this.verificationExpiry=verified.expiresAt;
         this.verificationDeadline=verified.expiresAt===undefined?undefined:performance.now()+Math.max(0,verified.expiresAt*1000-Date.now());
       } else this.verificationStatus="not_checked_browser";
-      socket.onmessage = event => this.handleMessage(event.data);
+      socket.onmessage = event => { if (this.socket === socket) this.handleMessage(event.data) };
       socket.onerror = () => { /* close supplies deterministic cleanup */ };
-      socket.onclose = () => this.handleClose();
+      socket.onclose = () => { if (this.socket === socket) this.handleClose() };
       this.setState(ConnectionState.Connected);
       this.startHeartbeat();
     } catch (error) {
@@ -250,7 +265,16 @@ export class OpenAxisClient {
 
   sendTags(tags: readonly string[]): void { this.sendMessage({ type: "tags", tags: [...tags] }) }
   sendFocus(focused: boolean): void { this.sendMessage({ type: "focus", focused }) }
-  sendCapabilities(capabilities: readonly string[]): void { this.sendMessage({ type: "capabilities", capabilities: [...capabilities] }) }
+  sendCapabilities(capabilities: readonly string[]): void {
+    this.sendMessage({ type: "capabilities", capabilities: [...capabilities] });
+  }
+  private publishMarkerStyles(snapshot: NavigationMarkerStylesMessage): void {
+    const current = this.currentMarkerStyles = structuredClone(snapshot);
+    this.notifyNavigation(listener => {
+      // An earlier listener may have withdrawn navigation or disconnected.
+      if (this.currentMarkerStyles === current) listener.onNavigationMarkerStyles?.(structuredClone(current));
+    });
+  }
   subscribe(axes: readonly string[]): void { this.sendMessage({ type: "subscribe", axes: [...axes] }) }
   sendMotionCancel(gestureId: OpenAxisInteger, reason?: string): void {
     this.sendMessage({ type: "motion_cancel", gesture_id: gestureId, ...(reason === undefined ? {} : { reason }) });
@@ -343,7 +367,16 @@ export class OpenAxisClient {
   private sendRaw(message: StandardMessage): void {
     if (!this.socket || this.socket.readyState !== OPEN) throw new Error("WebSocket is not open");
     this.socket.send(encode(packMessage(message)));
+    this.messageSent(message);
+  }
+
+  private messageSent(message: StandardMessage): void {
     this.lastSendAt = Date.now();
+    if (message.type !== "capabilities") return;
+    const previouslyAdvertised = this.navigationAdvertised;
+    this.navigationAdvertised = message.capabilities.includes("navigation");
+    if (previouslyAdvertised && !this.navigationAdvertised)
+      this.publishMarkerStyles({ type: "navigation.marker_styles", roles: {} });
   }
 
   private decodeEvent(data: unknown) {
@@ -369,6 +402,9 @@ export class OpenAxisClient {
       case "buttons": return this.notify(listener => listener.onButtons?.((message as { buttons: number }).buttons));
       case "motion_start": return this.notifyLifecycle(listener => listener.onMotionStart?.((message as { gesture_id: number }).gesture_id));
       case "motion_end": return this.notifyLifecycle(listener => listener.onMotionEnd?.((message as { gesture_id: number }).gesture_id));
+      case "navigation.marker_styles":
+        if (this.navigationAdvertised) this.publishMarkerStyles(message as NavigationMarkerStylesMessage);
+        return;
       case "navigation.state": return this.notifyNavigation(listener => listener.onNavigationState?.(message as NavigationStateMessage));
       case "camera.pose": return this.notifyNavigation(listener => listener.onCameraPose?.(message as CameraPoseMessage));
       case "camera.pivot": return this.notifyNavigation(listener => listener.onCameraPivot?.(message as CameraPivotMessage));
@@ -492,6 +528,8 @@ export class OpenAxisClient {
   }
 
   private closeSocket(): void {
+    this.navigationAdvertised = false;
+    this.currentMarkerStyles = undefined;
     this.verificationExpiry=undefined;
     this.verificationDeadline=undefined;
     this.verificationStatus=undefined;

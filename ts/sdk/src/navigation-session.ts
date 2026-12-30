@@ -1,9 +1,13 @@
+import { DEFAULT_MARKER_STYLES, resolveStyles, pivotMarkers, type NavigationMarker, type NavigationTarget } from "./markers.js";
+import { cameraFeedback, samePoint, type CameraFeedback } from "./camera-feedback.js";
+import { parseViewportBoundsValue } from "./protocol/parse.js";
+import { emitDiagnosticLog } from "./logging.js";
 import { NavigationPerformance } from "./navigation-performance.js";
 import { ConnectionState, type OpenAxisClient, type OpenAxisListener } from "./client.js";
 import { NavigationQuery, UNAVAILABLE } from "./navigation.js";
 import { parseCameraPoseValue, vec3Value, asMap } from "./protocol/parse.js";
 import { SessionState, comparePoses, type PoseComparison, type Token, type Effect, type AcceptedPose } from "./session-state.js";
-import type { CameraPoseValue, CameraPoseMessage, ObjectPoseMessage, CameraPivotMessage, ObjectPivotMessage, NavigationStateMessage, OpenAxisInteger, StandardMessage, Vec3, WireMap } from "./protocol/types.js";
+import type { CameraPoseValue, CameraPoseMessage, ObjectPoseMessage, CameraPivotMessage, ObjectPivotMessage, NavigationMarkerStylesMessage, NavigationStateMessage, OpenAxisInteger, StandardMessage, Vec3, WireMap } from "./protocol/types.js";
 import type { NavigationDiagnostics } from "./navigation-diagnostics.js";
 import type { NavigationEvent, NavigationEventMap, NavigationObserver } from "./navigation-observer.js";
 import type { ObjectPoseValue } from "./protocol/types.js";
@@ -22,6 +26,10 @@ export interface NavigationAdapter<C = unknown, P extends CameraPoseMessage | Ob
   isCurrent(context: C): boolean;
   beginQuery(context: C): NavigationCapture<Omit<P, "type" | "gesture_id" | "seq" | "applied_delta_id">>;
   applyPose(context: C, pose: P, navigation: NavigationStateMessage | undefined, pivot: Vec3 | undefined): WriteResult<Omit<P, "type" | "gesture_id" | "seq" | "applied_delta_id">>;
+  showNavigationMarkers?(context: C, target: NavigationTarget, markers: readonly NavigationMarker[]): void;
+  /** @deprecated Use showNavigationMarkers for resolved camera and object appearance. */
+  showCameraFeedback?(context: C, feedback: CameraFeedback | undefined): void;
+  /** Point-only fallback for adapters without a marker renderer. */
   showPivot?(context: C, point: Vec3 | undefined): void;
 }
 export type NavigationObjectAdapter<C = unknown> = NavigationAdapter<C, ObjectPoseMessage>;
@@ -44,13 +52,15 @@ export interface NavigationSessionOptions<C, O> {
   timeout?: number;
   maxQueries?: number;
   maxWork?: number;
+  /** Report an initial clear even when no native viewport is available yet. */
+  reportsViewportBounds?: boolean;
   drainBudget?: number;
   observer?: (event: string, values: Record<string, unknown>) => void;
   /** Typed passive event callback. Legacy observer remains supported. */
   onEvent?: NavigationObserver;
   diagnostics?: NavigationDiagnostics;
 }
-interface Stream<C = any> { state: SessionState; adapter?: NavigationAdapter<C, CameraPoseMessage | ObjectPoseMessage>; observation?: (context: C) => CameraPoseValue | undefined; bound?: { token: Token; context: C }; pivot?: Vec3 }
+interface Stream<C = any> { state: SessionState; adapter?: NavigationAdapter<C, CameraPoseMessage | ObjectPoseMessage>; observation?: (context: C) => CameraPoseValue | undefined; bound?: { token: Token; context: C }; pivot?: Vec3; reference?: CameraFeedback }
 interface QueryWork { query: NavigationQuery; token?: Token; epoch: number }
 interface Work { kind: string; token?: Token; value?: any; stream?: Stream }
 const monotonic = () => performance.now() / 1000;
@@ -78,6 +88,10 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
   private uiGesture?: OpenAxisInteger;
   private navigation?: NavigationStateMessage;
   private deferred?: Work;
+  private styles = DEFAULT_MARKER_STYLES;
+  private viewportPending = false;
+  private viewportVersion = 0;
+  private viewportSupported = false;
 
   constructor(private client: OpenAxisClient, adapter: NavigationAdapter<C>, private options: NavigationSessionOptions<C, O> = {}) {
     this.clock = options.clock ?? monotonic;
@@ -94,12 +108,12 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
   }
   get isActive(): boolean { return !this.closed && this.camera.state.gestureId !== undefined && !this.camera.state.ending }
   private notify<K extends keyof NavigationEventMap>(event: K, values: NavigationEventMap[K]): void {
-    try { this.options.diagnostics?.observe(event, values) } catch { /* passive */ }
-    try { this.options.onEvent?.({ event, values } as NavigationEvent) } catch { /* passive */ }
-    try { this.options.observer?.(event, values as unknown as Record<string,unknown>) } catch { /* passive */ }
+    try { this.options.diagnostics?.observe(event, values) } catch (error) { emitDiagnosticLog("error", `Navigation observer callback failed: ${String(error)}`) }
+    try { this.options.onEvent?.({ event, values } as NavigationEvent) } catch (error) { emitDiagnosticLog("error", `Navigation observer callback failed: ${String(error)}`) }
+    try { this.options.observer?.(event, values as unknown as Record<string,unknown>) } catch (error) { emitDiagnosticLog("error", `Navigation observer callback failed: ${String(error)}`) }
   }
   private wake(): void {
-    if (this.scheduled || this.draining || (!this.queue.length && !this.cleanup && !this.camera.state.ending)) return;
+    if (this.scheduled || this.draining || (!this.queue.length && !this.cleanup && !this.camera.state.ending && !this.viewportPending)) return;
     this.scheduled = true;
     try { this.scheduler.post(() => this.drain()) } catch (error) { this.scheduled = false; throw error }
   }
@@ -122,7 +136,7 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
     const last = this.queue.at(-1);
     if (work.kind !== "query" && last?.kind === work.kind && last.stream === work.stream
       && last.token?.epoch === work.token?.epoch && last.token?.generation === work.token?.generation) this.queue[this.queue.length - 1] = work;
-    else if (this.queue.filter(queued => queued.kind !== "pose").length < this.maxWork) this.queue.push(work);
+    else if (this.queue.filter(queued => queued.kind !== "pose" && queued.kind !== "styles").length < this.maxWork) this.queue.push(work);
     else return false;
     return true;
   }
@@ -133,6 +147,8 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
     for (const query of this.queries) this.reply(query);
     this.queue = []; this.cleanup = "connection_changed";
     this.send = state === ConnectionState.Connected ? this.client.captureNavigationSender() : undefined;
+    this.styles = this.send ? resolveStyles(this.client.markerStyles?.roles) : DEFAULT_MARKER_STYLES;
+    this.viewportVersion++; this.viewportSupported = this.options.reportsViewportBounds ?? false; this.viewportPending = !!this.send;
     this.wake();
   }
   onMotionStart(gestureId: OpenAxisInteger): void {
@@ -171,12 +187,77 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
     else this.notify("output_rejected", { kind: pose.type, gestureId: pose.gesture_id, reason: "inactive_or_stale_output" });
     this.wake();
   }
+  onNavigationMarkerStyles(snapshot: NavigationMarkerStylesMessage): void {
+    if (this.closed || !this.send) return;
+    const styles = resolveStyles(snapshot.roles);
+    if (JSON.stringify(styles) === JSON.stringify(this.styles)) return;
+    this.styles = styles;
+    if (this.camera.state.gestureId !== undefined && !this.camera.state.ending) {
+      this.queue = this.queue.filter(work => work.kind !== "styles");
+      this.queue.push({ kind: "styles", token: this.camera.state.token });
+      this.wake();
+    }
+  }
   onNavigationState(value: NavigationStateMessage): void { this.feedback("navigation", value.gesture_id, value) }
-  onCameraPivot(value: CameraPivotMessage): void { this.feedback("pivot", value.gesture_id, value.point, this.camera) }
-  onObjectPivot(value: ObjectPivotMessage): void { this.feedback("pivot", value.gesture_id, value.point, this.object) }
+  onCameraPivot(value: CameraPivotMessage): void { this.feedback("pivot", value.gesture_id, cameraFeedback(value), this.camera) }
+  onObjectPivot(value: ObjectPivotMessage): void { this.feedback("pivot", value.gesture_id, cameraFeedback(value), this.object) }
   private feedback(kind: string, gestureId: OpenAxisInteger, value: unknown, stream?: Stream): void {
     if (!this.closed && gestureId === this.camera.state.gestureId && !this.camera.state.ending) this.enqueue({ kind, value, token: this.camera.state.token, stream });
     this.wake();
+  }
+  /** Notify on resize/layout/availability changes; captures on the host worker. */
+  viewportChanged(): void {
+    if (this.closed) return;
+    this.viewportVersion++; this.viewportPending = !!this.send; this.wake();
+  }
+  private reportViewport(): void {
+    this.viewportPending = false;
+    const version = this.viewportVersion, send = this.send, token = this.camera.state.token;
+    const current = () => {
+      if (this.closed || send !== this.send || version !== this.viewportVersion || token.epoch !== this.camera.state.epoch) return false;
+      if (token.generation !== this.camera.state.generation) { this.viewportChanged(); return false }
+      return true;
+    };
+    if (!send) return;
+    const bound = this.camera.bound;
+    let value: unknown = UNAVAILABLE;
+    try {
+      const adapter = this.camera.adapter!;
+      const context = bound ? bound.context : adapter.captureContext();
+      if (!current()) return;
+      if (context === undefined) { if (this.viewportSupported) value = { bounds: null }; }
+      else if (!(adapter.isCurrent(context))) {
+        if (bound && current()) { this.contextChanged(); return }
+        if (this.viewportSupported) value = { bounds: null };
+      } else {
+        if (!current()) return;
+        const capture = adapter.beginQuery(context);
+        if (!current()) return;
+        value = capture.resolve("viewport.bounds");
+        if (!current()) return;
+        if (!(adapter.isCurrent(context))) {
+          if (bound && current()) { this.contextChanged(); return }
+          value = UNAVAILABLE;
+        }
+      }
+      if (value != null && value !== UNAVAILABLE) value = parseViewportBoundsValue(value);
+    } catch (error) { emitDiagnosticLog("error", "Viewport capture failed: " + String(error)); value = UNAVAILABLE }
+    if (!current()) return;
+    if (value == null || value === UNAVAILABLE) {
+      if (!this.viewportSupported) return;
+      value = { bounds: null };
+    }
+    this.viewportSupported = true;
+    try { send({ type: "viewport.bounds", ...parseViewportBoundsValue(value),
+      ...(bound && this.camera.state.current(bound.token) ? { gesture_id: this.camera.state.gestureId! } : {}) }); }
+    catch (error) { emitDiagnosticLog("error", "Viewport send failed: " + String(error)) }
+  }
+  private showFeedback(stream: Stream, context: any, feedback?: CameraFeedback): void {
+    if (stream.adapter?.showNavigationMarkers)
+      stream.adapter.showNavigationMarkers(context, stream === this.camera ? "camera" : "object", pivotMarkers(feedback, this.styles));
+    else if (stream === this.camera && stream.adapter?.showCameraFeedback)
+      stream.adapter.showCameraFeedback(context, feedback);
+    else stream.adapter?.showPivot?.(context, feedback?.point);
   }
   nativeCameraChanged(): void { this.changed(this.camera) }
   nativeObjectChanged(): void { this.changed(this.object) }
@@ -184,7 +265,11 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
     if (!this.closed && stream.state.ready) this.enqueue({ kind: "observe", token: stream.state.token, stream });
     this.wake();
   }
-  contextChanged(): void { this.effect(this.camera, this.camera.state.cancel(this.camera.state.token, "context_changed")) }
+  contextChanged(): void {
+    const effect = this.camera.state.cancel(this.camera.state.token, "context_changed");
+    this.effect(this.camera, effect);
+    if (effect.kind !== "cancel") this.viewportChanged();
+  }
   checkContext(): void {
     const bound = this.camera.bound ?? this.object.bound;
     if (bound) this.valid(bound.token);
@@ -192,7 +277,7 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
   private valid(token: Token): boolean {
     let valid = true;
     for (const stream of [this.camera, this.object] as Stream[]) if (stream.bound) {
-      try { valid = stream.adapter!.isCurrent(stream.bound.context) && valid } catch { valid = false }
+      try { valid = stream.adapter!.isCurrent(stream.bound.context) && valid } catch (error) { emitDiagnosticLog("error", `Navigation context callback failed: ${String(error)}`); valid = false }
     }
     const current = !this.closed && this.camera.state.current(token);
     if (current && !valid) this.effect(this.camera, this.camera.state.cancel(token, "context_changed"));
@@ -210,6 +295,7 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
   }
   private query(work: QueryWork): void {
     if (!this.queries.has(work)) return;
+    const viewportVersion = this.viewportVersion;
     const started = this.clock();
     this.notify("query_started", { query: work.query });
     const captures = new Map<Stream, { context: any; capture: NavigationCapture }>();
@@ -230,6 +316,7 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
               }
             }
             value = item?.capture.resolve(name) ?? UNAVAILABLE;
+            if (value !== UNAVAILABLE && name === "viewport.bounds") value = parseViewportBoundsValue(value);
             if (value !== UNAVAILABLE && name === "camera.pose") parseCameraPoseValue(value);
             if (value !== UNAVAILABLE && name === "object.pose") { const p = asMap(value); vec3Value(p.t, "object.pose.t"); vec3Value(p.r, "object.pose.r") }
           }
@@ -241,7 +328,7 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
       const observations = new Map<Stream, CameraPoseValue | undefined>();
       for (const [stream, item] of captures) {
         valid = stream.adapter!.isCurrent(item.context) && valid;
-        try { observations.set(stream, stream.observation ? item.capture.initialObservation?.() : undefined) } catch { /* unknown */ }
+        try { observations.set(stream, stream.observation ? item.capture.initialObservation?.() : undefined) } catch (error) { emitDiagnosticLog("error", `Navigation observation callback failed: ${String(error)}`) }
       }
       // Observation and validation can reenter the session.
       valid = valid && !this.closed && this.queries.has(work) && work.epoch === this.camera.state.epoch && (!work.token || this.valid(work.token));
@@ -256,6 +343,11 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
         }
       }
       if (!valid && work.token) this.effect(this.camera, this.camera.state.cancel(work.token, "context_changed"));
+      const viewportFirst = (result.first as { name: string } | null)?.name === "viewport.bounds";
+      if (viewportVersion !== this.viewportVersion) {
+        delete (result.values as WireMap)["viewport.bounds"];
+        if (viewportFirst) result.first = null;
+      } else if (valid && ((result.values as WireMap)["viewport.bounds"] !== undefined || viewportFirst)) this.viewportSupported = true;
       this.reply(work, valid ? result : undefined);
       if (valid) this.notify("query_completed", { query: work.query, result, durationMs: (this.clock() - started) * 1000 });
       else this.notify("query_failed", { query: work.query, error: "Navigation context unavailable", durationMs: (this.clock() - started) * 1000 });
@@ -265,13 +357,27 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
   private process(work: Work): void {
     const token = work.token!;
     if (!this.valid(token)) return;
+    if (work.kind === "styles") {
+      for (const stream of [this.camera, this.object] as Stream[]) {
+        if (!stream.bound || !stream.reference || !stream.adapter?.showNavigationMarkers) continue;
+        if (!this.valid(token)) return;
+        try { this.showFeedback(stream, stream.bound.context, stream.reference) }
+        catch (error) { emitDiagnosticLog("error", `Navigation marker refresh failed: ${String(error)}`) }
+      }
+      return;
+    }
     if (work.kind === "navigation") { this.navigation = work.value; this.notify("navigation_state", { state: work.value }) }
     else {
       const stream = work.stream!;
       if (!stream.bound) return;
       if (work.kind === "pivot") {
-        stream.pivot = work.value;
-        try { stream.adapter?.showPivot?.(stream.bound.context, stream.pivot) } catch { /* optional */ }
+        const feedback: CameraFeedback = work.value;
+        const pointOnly = !stream.adapter?.showNavigationMarkers && !(stream === this.camera && stream.adapter?.showCameraFeedback);
+        const anchorOnly = pointOnly && samePoint(stream.pivot, feedback.point)
+          && !samePoint(stream.reference?.anchor, feedback.anchor);
+        stream.reference = feedback;
+        stream.pivot = feedback.point;
+        try { if (!anchorOnly) this.showFeedback(stream, stream.bound.context, feedback) } catch (error) { emitDiagnosticLog("error", `Navigation pivot callback failed: ${String(error)}`) }
       } else {
         if (stream === this.camera && work.kind === "pose" && this.needsPivot()) { this.deferred = work; return }
         let actual: CameraPoseValue | undefined;
@@ -279,7 +385,7 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
         let receivedAt = work.kind === "pose" ? perf?.process(work.value.pose.seq, this.clock()) : undefined;
         if (stream.observation) {
           const started = this.clock();
-          try { actual = stream.observation(stream.bound.context) } catch { /* unknown */ }
+          try { actual = stream.observation(stream.bound.context) } catch (error) { emitDiagnosticLog("error", `Navigation observation callback failed: ${String(error)}`) }
           perf?.observation.add(this.clock() - started);
         }
         if (!this.valid(token)) return;
@@ -292,7 +398,7 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
           let result: WriteResult;
           const context = stream.bound.context;
           const applyStarted = this.clock();
-          try { result = stream.adapter!.applyPose(stream.bound.context, accepted.pose, this.navigation, stream.pivot) } catch { result = { success: false } }
+          try { result = stream.adapter!.applyPose(stream.bound.context, accepted.pose, this.navigation, stream.pivot) } catch (error) { emitDiagnosticLog("error", `Navigation applyPose callback failed: ${String(error)}`); result = { success: false } }
           perf?.applied(applyStarted, this.clock(), result.success, receivedAt);
           this.valid(token);
           effect = stream.state.complete(effect.write!, stream === this.object || stream.observation ? result.realizedPose : undefined, this.clock(), result.success);
@@ -315,7 +421,10 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
       this.performance.finish(effect.reason!, this.clock(), token);
       const other = stream === this.camera ? this.object : this.camera;
       other.state.cancel(token, effect.reason!);
-      if (token.epoch === this.camera.state.epoch && this.camera.state.generation === token.generation + 1) this.cleanup = effect.reason;
+      if (token.epoch === this.camera.state.epoch && this.camera.state.generation === token.generation + 1) {
+        this.cleanup = effect.reason;
+        if (effect.reason === "context_changed") this.viewportChanged();
+      }
       this.queue = this.queue.filter(work => work.token?.generation !== token.generation || work.token?.epoch !== token.epoch);
       for (const work of this.queries) if (work.token?.generation === token.generation && work.epoch === token.epoch) this.reply(work);
       this.notify("cancelled", { gestureId: effect.gestureId!, reason: effect.reason! });
@@ -353,14 +462,15 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
         if (this.cleanup) {
           const reason = this.cleanup; this.cleanup = undefined;
           for (const stream of [this.camera, this.object] as Stream[]) {
-            if (stream.bound) try { stream.adapter?.showPivot?.(stream.bound.context, undefined) } catch { /* optional */ }
-            stream.bound = undefined; stream.pivot = undefined;
+            if (stream.bound) try { this.showFeedback(stream, stream.bound.context) } catch (error) { emitDiagnosticLog("error", `Navigation pivot callback failed: ${String(error)}`) }
+            stream.bound = undefined; stream.pivot = undefined; stream.reference = undefined;
           }
           this.navigation = undefined; this.deferred = undefined;
           if (this.uiGesture !== undefined) { const gestureId = this.uiGesture; this.uiGesture = undefined; this.notify("gesture_finished", { gestureId, reason }) }
         }
         const gestureId = this.closed ? undefined : this.camera.state.gestureId;
         if (gestureId !== undefined && this.uiGesture !== gestureId) { this.uiGesture = gestureId; this.notify("gesture_started", { gestureId }) }
+        if (this.viewportPending) { this.reportViewport(); continue }
         const work = this.queue.shift();
         if (!work) {
           if (this.camera.state.ending) { this.performance.finish("motion_end", this.clock()); this.camera.state.finish(this.camera.state.token); this.object.state.finish(this.object.state.token); this.cleanup = "motion_end" }
@@ -375,7 +485,7 @@ export class NavigationSession<C = unknown, O = unknown> implements OpenAxisList
     this.performance.finish("closed", this.clock());
     this.closed = true; this.camera.state.connection(); this.object.state.connection();
     for (const query of this.queries) this.reply(query);
-    this.queue = []; this.cleanup = "closed"; this.detach(); this.wake();
+    this.queue = []; this.cleanup = "closed"; this.viewportPending = false; this.viewportVersion++; this.detach(); this.wake();
   }
 }
 

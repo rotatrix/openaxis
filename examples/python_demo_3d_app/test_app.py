@@ -9,10 +9,12 @@ import os
 import asyncio
 import sys
 import unittest
+from unittest.mock import AsyncMock, patch
 
 import msgpack
 from websockets.asyncio.server import serve
 from openaxis.navigation import UNAVAILABLE
+from openaxis.markers import DEFAULT_STYLES, NavigationMarker
 from application import MyApplication, MyCamera as Camera, MyScene, rotate
 from pathlib import Path
 import json
@@ -54,17 +56,17 @@ class TestDiagnosticRendering(unittest.TestCase):
         from direct.showbase.ShowBase import ShowBase
         from panda3d.core import PNMImage, RenderModeAttrib
         from openaxis.navigation_diagnostics import (
-            COLORS, DiagnosticMarker, DiagnosticPresentation, DiagnosticSegment,
+            COLORS, DiagnosticBox, DiagnosticMarker, DiagnosticPresentation, DiagnosticSegment,
         )
         base = ShowBase(windowType='offscreen')
         try:
             base.set_background_color(0,0,0)
             size = (base.win.get_x_size(),base.win.get_y_size())
-            frame = DiagnosticPresentation(None,
+            frame = DiagnosticPresentation(None, boxes=(DiagnosticBox((0,0,0),(1,1,1),'0 | pick bounds','cursor'),),
                 segments=(DiagnosticSegment((-1,0,0),(1,0,0),'cursor',1,.35),
                           DiagnosticSegment((0,0,0),(0,1,0),'axis_y',3)),
                 markers=(DiagnosticMarker('pick.cursor\npick.cursor.selection',(100,120),'cursor'),))
-            app = SimpleNamespace(base=base,scene=base.render,size=size,
+            app = SimpleNamespace(base=base,scene=base.render,size=size,project=lambda point: (190,200),get_camera=lambda: None,
                 diagnostic_frame=lambda:frame,diagnostic_colors=COLORS,
                 _diagnostic_nodes=[],_diagnostic_key=None)
             MyApplication._draw_diagnostics(app)
@@ -76,6 +78,9 @@ class TestDiagnosticRendering(unittest.TestCase):
                 base.graphics_engine.render_frame()
             pixels = PNMImage()
             self.assertTrue(base.win.get_screenshot(pixels))
+            self.assertTrue(any(
+                (color := pixels.get_xel(x,y))[0] > .2 and color[1] > .2 and color[2] < .15
+                for x in range(196,275) for y in range(198,215)), 'bounds label missing')
             # Both label lines must render to the right of the sample, away from
             # the crosshair itself. This catches Panda's incompatible pixel2d transform.
             for top,bottom in ((99,115),(115,131)):
@@ -218,6 +223,9 @@ class TestDemoApp(unittest.TestCase):
         self.assertIs(capture.resolve('pick.cursor.selection'), UNAVAILABLE)
         self.assertEqual(capture.resolve('pick.viewport_center.selection')['point'], (0,0,1))
         self.assertEqual(capture.resolve('viewport.aspect'), 1.5)
+        hit = capture.resolve('pick.viewport_center.selection')
+        self.assertEqual(hit['bounds_path'], [{'bounds': hit['bounds']}])
+        self.assertIs(capture.resolve('viewport.bounds'), UNAVAILABLE)
         self.assertIs(capture.resolve('future.fact'), UNAVAILABLE)
 
     def test_write_readback_pivot_and_context(self):
@@ -230,10 +238,12 @@ class TestDemoApp(unittest.TestCase):
             for a, b in zip(actual.value()[key], desired.value()[key]):
                 self.assertAlmostEqual(a, b, delta=1e-5)
         self.assertEqual(actual.ortho_extent, desired.ortho_extent)
-        self.adapter.show_pivot(self.app, (1,2,3))
-        self.assertEqual(self.app.pivot, (1,2,3))
-        self.adapter.show_pivot(self.app, None)
-        self.assertIsNone(self.app.pivot)
+        markers = (NavigationMarker('pivot', (1,2,3), DEFAULT_STYLES['pivot']),
+                   NavigationMarker('anchor', (4,5,6), DEFAULT_STYLES['anchor']))
+        self.adapter.show_navigation_markers(self.app, 'camera', markers)
+        self.assertEqual(self.app.navigation_markers['camera'], (self.app, markers))
+        self.adapter.show_navigation_markers(self.app, 'camera', ())
+        self.assertFalse(self.app.navigation_markers)
         self.app.alive = False
         self.assertFalse(self.adapter.is_current(self.app))
 
@@ -359,9 +369,12 @@ class TestViewerConnection(unittest.IsolatedAsyncioTestCase):
         app = MyScene(FIXTURE)
         app.set_status = lambda text: None
         app.has_focus = lambda: True
+        app.get_cursor_position = lambda: None
         return app
 
-    async def test_reconnect_replays_current_context_and_shutdown_closes_socket(self):
+    # The local protocol fixture has no server credential; verification has SDK tests.
+    @patch('openaxis.client.OpenAxisClient._verify_connection', new_callable=AsyncMock)
+    async def test_reconnect_replays_current_context_and_shutdown_closes_socket(self, _verify):
         app = self.make_app()
         complete = asyncio.get_running_loop().create_future()
         attempts = []
@@ -466,8 +479,88 @@ class TestViewerConnection(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(integration._metadata_tasks)
 
 
-async def gui_test():
+def check_hierarchy_diagnostics(app):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from panda3d.core import Filename, PNMImage
+    from openaxis.navigation_diagnostics import NavigationDiagnostics, COLORS
+    old_camera, old_frame, old_colors = app.get_camera(), app.diagnostic_frame, app.diagnostic_colors
+    collector = NavigationDiagnostics(enabled=True, log=lambda *_: None)
+    bounds = lambda n: {'min': [-n,-n,-n], 'max': [n,n,n]}
+    query = SimpleNamespace(request_id=1, gesture_id=1, values=('model.bounds','pick.cursor'), first=())
+    collector.observe('query_started', query=query)
+    collector.set_context(app)
+    for name,value in [('model.bounds', bounds(3)), ('pick.cursor', {
+        'point': [0,0,0], 'bounds': bounds(1),
+        'bounds_path': [{'bounds': bounds(n)} for n in (.5,1,2,3)],
+    })]:
+        collector.observe('fact', query=query, name=name, value=value, duration_ms=0, error=None)
+    collector.observe('query_completed', query=query, result={}, duration_ms=0)
+    app.diagnostic_frame, app.diagnostic_colors = collector.presentation, COLORS
+    expected = {'0', '1 | pick bounds', '2', '3 | model'}
+    try:
+        for projection in ('perspective', 'orthographic'):
+            app.set_camera(MyCamera(position=(0,0,10), vertical_fov=1 if projection == 'perspective' else None,
+                                    vertical_span=8 if projection == 'orthographic' else None))
+            app._draw_diagnostics()
+            labels = {node.getText(): node for node in app._diagnostic_nodes
+                      if hasattr(node, 'getText') and node.getText() in expected}
+            assert set(labels) == expected
+            positions = {name: tuple(node.getPos()) for name,node in labels.items()}
+            app.base.graphics_engine.render_frame()
+            image = PNMImage()
+            assert app.base.win.get_screenshot(image)
+            for node in labels.values():
+                x,y = node.getPos()
+                x,y = int((x+1)*app.size[0]/2), int((1-y)*app.size[1]/2)
+                assert any(max(image.get_xel(px,py)) > .6
+                           for px in range(max(0,x),min(image.get_x_size(),x+8))
+                           for py in range(max(0,y-14),min(image.get_y_size(),y+2))), 'box label is not visible'
+            output = Path(__file__).resolve().parents[2] / 'build' / f'hierarchy-{projection}.png'
+            output.parent.mkdir(exist_ok=True)
+            assert app.base.win.save_screenshot(Filename.from_os_specific(str(output)))
+            app.set_camera(replace(app.get_camera(), position=(1,0,10)))
+            app._draw_diagnostics()
+            moved = {node.getText(): tuple(node.getPos()) for node in app._diagnostic_nodes
+                     if hasattr(node, 'getText') and node.getText() in expected}
+            assert moved != positions, 'world bounds labels did not follow the camera'
+        collector.set_enabled(False)
+        app._draw_diagnostics()
+        assert not any(hasattr(node, 'getText') and node.getText() in expected for node in app._diagnostic_nodes)
+    finally:
+        app.diagnostic_frame, app.diagnostic_colors = old_frame, old_colors
+        app.set_camera(old_camera)
+        app._draw_diagnostics()
+
+
+@patch('openaxis.client.OpenAxisClient._verify_connection', new_callable=AsyncMock)
+async def gui_test(_verify):
     app = MyApplication(FIXTURE)
+    for _ in range(3): app.pump_events()
+    native_bounds = app.viewport_sample.fact()['bounds']
+    original_size = app.size
+    expected_space = 'desktop-relative' if sys.platform == 'darwin' else 'client-relative'
+    assert native_bounds['coordinate_space'] == expected_space
+    if sys.platform in ('win32', 'darwin'):
+        assert native_bounds['window']['id']
+    if sys.platform != 'darwin':
+        assert native_bounds['rect']['x'] == native_bounds['rect']['y'] == 0
+    assert native_bounds['rect']['width'] > 0 and native_bounds['rect']['height'] > 0
+    capture = MyNavigationAdapter(app).begin_query(app)
+    reported = []
+    app.on_viewport_changed = lambda: reported.append(app.viewport_sample.fact())
+    from panda3d.core import WindowProperties
+    props = WindowProperties()
+    props.set_size(app.size[0] + 40, app.size[1] + 20)
+    app.base.win.request_properties(props)
+    for _ in range(5): app.pump_events()
+    assert reported and reported[-1]['bounds']['rect']['width'] > native_bounds['rect']['width']
+    assert reported[-1]['bounds']['rect']['height'] > native_bounds['rect']['height']
+    assert capture.resolve('viewport.bounds')['bounds'] == native_bounds
+    props.set_size(*original_size)
+    app.base.win.request_properties(props)
+    for _ in range(5): app.pump_events()
+    app.on_viewport_changed = lambda: None
     if sys.platform == 'win32':
         import ctypes
         from ctypes import wintypes
@@ -590,6 +683,7 @@ async def gui_test():
     app.base.messenger.send('enter')
     assert app.operation is None, 'Enter must accept active edit'
     app.get_cursor_position = original_cursor
+    check_hierarchy_diagnostics(app)
     done = asyncio.get_running_loop().create_future()
 
     async def server(socket):
@@ -603,20 +697,44 @@ async def gui_test():
             await send(dict(type='hello_ack', proto='openaxis/1.0', server_name='viewer-test'))
             await send(dict(type='motion_start', gesture_id=1))
             await send(dict(type='request', id=1, method='navigation.query',
-                params=dict(gesture_id=1, values=['camera.pose','viewport.aspect'], first=['pick.viewport_center'])))
+                params=dict(gesture_id=1, values=['camera.pose','viewport.aspect','viewport.bounds'], first=['pick.viewport_center'])))
             while True:
                 reply = msgpack.unpackb(await socket.recv(), raw=False)
                 if reply['type'] == 'response':
                     assert reply['result']['first']['name'] == 'pick.viewport_center'
+                    viewport = reply['result']['values']['viewport.bounds']['bounds']
+                    assert viewport == app.viewport_sample.fact()['bounds']
                     break
-            await send(dict(type='camera.pivot', gesture_id=1, point=[0,0,1]))
+            # Resize during an active gesture updates bounds without retiring it.
+            original_size = app.size
+            for size in ((original_size[0] + 40, original_size[1] + 20), original_size):
+                props = WindowProperties()
+                props.set_size(*size)
+                app.base.win.request_properties(props)
+                while True:
+                    update = msgpack.unpackb(await asyncio.wait_for(socket.recv(), 2), raw=False)
+                    assert update['type'] != 'motion_cancel'
+                    if update['type'] == 'viewport.bounds' and app.size == size and update['bounds'] == app.viewport_sample.fact()['bounds']:
+                        assert update['bounds']['coordinate_space'] == expected_space
+                        break
+            def visible(role):
+                cached = app.marker_nodes.get(('camera', role))
+                return cached and cached[1] and not cached[1].is_hidden()
+
+            def marker_point(role):
+                _, markers = app.navigation_markers.get('camera', (None, ()))
+                return next((marker.point for marker in markers if marker.role == role), None)
+
+            await send(dict(type='camera.pivot', gesture_id=1, point=[0,0,1], anchor=[.4,.3,1]))
             await send(dict(type='camera.pose', gesture_id=1, seq=1, t=[1,0,10], r=[0,0,0], fov=1.0))
             for _ in range(120):
                 await asyncio.sleep(1/60)
-                if app.camera.position == (1,0,10) and not app.marker.is_hidden():
+                if app.camera.position == (1,0,10) and visible('pivot') and visible('anchor'):
                     break
             assert app.camera.position == (1,0,10), app.camera
-            assert not app.marker.is_hidden(), 'marker was not drawn'
+            assert visible('pivot'), 'marker was not drawn'
+            assert visible('anchor'), 'surface anchor was not drawn'
+            assert marker_point('anchor') == (.4,.3,1)
             assert len(app.models) == 3
             assert app.diagnostic_frame().lines, "SDK diagnostic presentation is empty"
             assert app._diagnostic_nodes, "diagnostic renderer did not run"
@@ -626,18 +744,119 @@ async def gui_test():
             output.parent.mkdir(exist_ok=True)
             app.base.graphics_engine.render_frame()
             assert app.base.win.save_screenshot(Filename.from_os_specific(str(output)))
-            # Orthographic projection must still render the blue fixture object.
             from panda3d.core import PNMImage
+
+            def framebuffer_point(world_point):
+                x, y, _ = app.project(world_point)
+                return (int(x * app.base.win.get_fb_x_size() / app.size[0]),
+                        int(y * app.base.win.get_fb_y_size() / app.size[1]))
+
+            def check_anchor_ticks():
+                app.base.graphics_engine.render_frame()
+                pixels = PNMImage()
+                assert app.base.win.get_screenshot(pixels)
+                x,y = framebuffer_point(marker_point('anchor'))
+                ratio = app.marker_pixel_ratio()
+                node = app.marker_nodes[('camera','anchor')][1]
+                node.hide()
+                app.base.graphics_engine.render_frame()
+                background = PNMImage()
+                assert app.base.win.get_screenshot(background)
+                node.show()
+                def changed(dx, dy):
+                    return (pixels.get_xel(x+dx,y+dy) -
+                            background.get_xel(x+dx,y+dy)).length() > .04
+                reach = math.ceil(5.5 * ratio + 1)
+                count = sum(changed(dx,dy) for dx in range(-reach,reach+1)
+                            for dy in range(-reach,reach+1))
+                assert 3 <= count <= 75 * ratio**2, ('outlined anchor coverage', count)
+                assert not changed(0,0), 'anchor center filled'
+
+            check_anchor_ticks()
+            # Change the artwork over the wire while both references stay put.
+            from dataclasses import asdict
+            large = dict(asdict(DEFAULT_STYLES['anchor']), inner_radius_px=10, outer_radius_px=13, outline_width_px=1)
+            await send(dict(type='navigation.marker_styles', roles={'anchor': large}))
+            for _ in range(120):
+                await asyncio.sleep(1/60)
+                if app.marker_nodes[('camera','anchor')][2] == 28:
+                    break
+            assert app.marker_nodes[('camera','anchor')][2] == 28
+            assert marker_point('anchor') == (.4,.3,1)
+            await send(dict(type='navigation.marker_styles', roles={}))
+            for _ in range(120):
+                await asyncio.sleep(1/60)
+                if app.marker_nodes[('camera','anchor')][2] == 11:
+                    break
+            assert app.marker_nodes[('camera','anchor')][2] == 11
+
+            # Exercise the real framebuffer with controlled viewport scale.
+            # Compare against the same frame without the glyph to count its rim.
+            original_ratio = app.marker_pixel_ratio
+            for ratio in (1, 2):
+                app.marker_pixel_ratio = lambda: ratio
+                app._draw_markers()
+                _, node, logical_side = app.marker_nodes[('camera','pivot')]
+                assert logical_side == 11
+                x, y = framebuffer_point(marker_point('pivot'))
+                def scanline():
+                    app.base.graphics_engine.render_frame()
+                    pixels = PNMImage()
+                    assert app.base.win.get_screenshot(pixels)
+                    return [pixels.get_xel(int(x)+dx,int(y)) for dx in range(-17,18)]
+                painted = scanline()
+                node.hide()
+                background = scanline()
+                node.show()
+                width = sum((a-b).length() > .1 for a,b in zip(painted, background))
+                assert abs(width - 11 * ratio) <= 1, (ratio, width)
+            app.marker_pixel_ratio = original_ratio
+            app._draw_markers()
+            # Orthographic projection must still render the blue fixture object.
             saved_camera = app.get_camera()
             app.toggle_projection()
             app.pump_events()
-            x,y = app.project((.4,.3,1))[:2]
+            check_anchor_ticks()
+            x,y = framebuffer_point((.4,.3,1))
             app.base.graphics_engine.render_frame()
             pixels = PNMImage()
             assert app.base.win.get_screenshot(pixels)
             color = pixels.get_xel(int(x),int(y))
             assert color[2] > .5 and color[1] > .3, ('orthographic object missing', color)
             app.set_camera(saved_camera)
+            # The primary point stays fixed across anchor-only updates and clears.
+            for anchor in ((.6,.4,1), (0,0,1), None, (.4,.3,1)):
+                await send(dict(type='camera.pivot', gesture_id=1, point=[0,0,1], anchor=anchor))
+                hidden = anchor is None or anchor == (0,0,1)
+                for _ in range(120):
+                    await asyncio.sleep(1/60)
+                    if marker_point('anchor') == (None if hidden else anchor) and bool(visible('anchor')) != hidden:
+                        break
+                assert marker_point('anchor') == (None if hidden else anchor)
+                assert bool(visible('anchor')) != hidden, 'anchor visibility did not update'
+                assert marker_point('pivot') == (0,0,1) and visible('pivot')
+            # Place the pivot behind the right edge of the blue box. One half
+            # covers its front face, the other half projects onto empty space.
+            edge = (1, .5, .8)
+            await send(dict(type='camera.pivot', gesture_id=1, point=edge))
+            for _ in range(120):
+                await asyncio.sleep(1/60)
+                if marker_point('pivot') == edge:
+                    break
+            assert marker_point('pivot') == edge
+            x, y = framebuffer_point(edge)
+            def edge_colors():
+                app._draw_markers()
+                app.base.graphics_engine.render_frame()
+                image = PNMImage()
+                assert app.base.win.get_screenshot(image)
+                return [image.get_xel(int(x)+offset, int(y)) for offset in (-2,2)]
+            covered, exposed = edge_colors()
+            assert exposed[1] > .9 and exposed[0] < .1, exposed
+            assert .2 < covered[1] < .85 and covered[2] > .2, covered
+            app.depth_occlusion = False
+            assert all(c[1] > .9 and c[0] < .1 for c in edge_colors())
+            app.depth_occlusion = True
             # The same world-space overlay must cover both background and objects.
             from types import SimpleNamespace
             from panda3d.core import PNMImage
@@ -645,7 +864,7 @@ async def gui_test():
             try:
                 app.diagnostic_colors = dict(original_colors, overlay_test=(255, 0, 255))
                 app.diagnostic_frame = lambda: SimpleNamespace(
-                    revision=-1, expires_at=None, context=app, lines=[], markers=[],
+                    revision=-1, expires_at=None, context=app, lines=[], markers=[], boxes=[],
                     segments=[SimpleNamespace(start=(-5,0,-2), end=(7,0,-2),
                                               tone='overlay_test', width=5, opacity=1)])
                 app._draw_diagnostics()
@@ -678,9 +897,10 @@ async def gui_test():
             await send(dict(type='motion_end', gesture_id=1))
             for _ in range(120):
                 await asyncio.sleep(1/60)
-                if app.pivot is None:
+                if marker_point('pivot') is None and marker_point('anchor') is None and not visible('anchor'):
                     break
-            assert app.pivot is None, 'gesture cleanup did not hide marker'
+            assert marker_point('pivot') is None, 'gesture cleanup did not hide marker'
+            assert marker_point('anchor') is None and not visible('anchor'), 'gesture cleanup left the anchor visible'
             # Object stream uses the actual SDK adapter and application transaction.
             app.begin_object_edit(0)
             await send(dict(type='motion_start',gesture_id=2))

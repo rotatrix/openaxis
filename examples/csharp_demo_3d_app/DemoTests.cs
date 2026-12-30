@@ -20,11 +20,67 @@ internal static class DemoTests
         try
         {
             app.Resize(900, 600);
+            Check(new MyQueryCapture(app).Resolve("viewport.bounds") == NavigationQuery.Unavailable,
+                "headless captures have no native viewport");
             Geometry(app); Controls(app); Diagnostics(app); Adapters(app);
 
         }
         finally { app.Close(); }
         Console.WriteLine($"C# viewer: {checks} checks passed (geometry, controls, diagnostics and adapters).");
+    }
+    static NavigationMarker[] Markers(Vec3 pivot, Vec3? anchor = null)
+    {
+        var primary = new NavigationMarker(MarkerRole.Pivot,pivot,MarkerStyle.DefaultPivot);
+        return anchor is Vec3 a ? new[] { primary,new NavigationMarker(MarkerRole.Anchor,a,MarkerStyle.DefaultAnchor) } : new[] { primary };
+    }
+    public static void PrepareScreenshot(MyApplication app)
+    {
+        var capture = new MyQueryCapture(app);
+        var viewport = ViewportBounds.Unpack((Dictionary<string, object>)capture.Resolve("viewport.bounds")!).Pack();
+        Check(MessagePack.MessagePackSerializer.Serialize(viewport).Length > 0, "viewport wire encoding");
+        var bounds = System.Text.Json.JsonSerializer.SerializeToElement(viewport).GetProperty("bounds");
+        Check(bounds.GetProperty("coordinate_space").GetString() == (OperatingSystem.IsMacOS() ? "desktop-relative" : "client-relative"), "native coordinate space");
+        int width = OperatingSystem.IsWindows() ? Raylib.GetRenderWidth() : Raylib.GetScreenWidth();
+        int height = OperatingSystem.IsWindows() ? Raylib.GetRenderHeight() : Raylib.GetScreenHeight();
+        Check(bounds.GetProperty("rect").GetProperty("width").GetInt32() == width, "native viewport width");
+        Check(bounds.GetProperty("rect").GetProperty("height").GetInt32() == height, "native viewport height");
+        if (OperatingSystem.IsWindows())
+            Check(bounds.GetProperty("window").GetProperty("kind").GetString() == "win32-hwnd", "native window identity");
+        if (OperatingSystem.IsMacOS())
+            Check(bounds.GetProperty("window").GetProperty("kind").GetString() == "macos-window-number", "macOS identity");
+        if (OperatingSystem.IsLinux())
+            Check(!bounds.TryGetProperty("window", out _), "no synthetic XID");
+        void WaitForViewport(Func<bool> ready, string message)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            do
+            {
+                Raylib.PollInputEvents();
+                app.PollInput();
+                if (ready()) return;
+                Thread.Sleep(10);
+            } while (timer.ElapsedMilliseconds < 3000);
+            throw new Exception(message);
+        }
+        int changes = 0;
+        var notify = app.ViewportChanged;
+        app.ViewportChanged = () => { changes++; notify(); };
+        try
+        {
+            Raylib.SetWindowSize(width + 40, height + 20);
+            WaitForViewport(() => app.CurrentViewport?.Rect?.Width == width + 40 &&
+                app.CurrentViewport?.Rect?.Height == height + 20, "native resize bounds");
+            var captured = ViewportBounds.Unpack((Dictionary<string, object>)capture.Resolve("viewport.bounds")!).Bounds!;
+            Check((double)((Dictionary<string, object>)captured["rect"])["width"] == width, "viewport snapshot survives resize");
+            Raylib.MinimizeWindow();
+            WaitForViewport(() => app.CurrentViewport == Viewport.Clear(), "minimize clears bounds");
+            Raylib.RestoreWindow(); Raylib.SetWindowSize(width, height);
+            WaitForViewport(() => app.CurrentViewport?.Rect?.Width == width, "restore recaptures bounds");
+            Check(changes >= 3, "resize and visibility notify session");
+        }
+        finally { app.ViewportChanged = notify; }
+        app.SetCamera(new CameraPoseValue(new Vec3(0,0,10), default, fov: 1));
+        new MyNavigationAdapter(app).ShowNavigationMarkers(app, NavigationTarget.Camera, Markers(new Vec3(0,0,0), new Vec3(1,0,1)));
     }
     static void SharedScene()
     {
@@ -45,7 +101,14 @@ internal static class DemoTests
                 var hit = app.Pick(new Point(450, 300), selectionOnly: true);
                 var expected = probe.GetProperty("hit");
                 if (expected.ValueKind == System.Text.Json.JsonValueKind.Null) Check(hit == null, $"triangle hole: {index}");
-                else { Check(hit?.Index == index, $"triangle hit: {index}"); Near(hit!.Position, Vector(expected), $"triangle position: {index}"); }
+                else {
+                    Check(hit?.Index == index, $"triangle hit: {index}"); Near(hit!.Position, Vector(expected), $"triangle position: {index}");
+                    var result = (Dictionary<string, object>)new MyQueryCapture(app).Resolve("pick.viewport_center.selection")!;
+                    Check(MessagePack.MessagePackSerializer.Serialize(result).Length > 0, "hierarchical pick wire encoding");
+                    var path = System.Text.Json.JsonSerializer.SerializeToElement(result["bounds_path"]);
+                    Check(path.GetArrayLength() == 1, "picked object ancestry");
+                    Check(path[0].GetProperty("bounds").ToString() == System.Text.Json.JsonSerializer.SerializeToElement(result["bounds"]).ToString(), "legacy bounds match leaf");
+                }
             }
             app.ResetScene(); app.Select(7); app.BeginEdit(); var original = app.GetObject(7);
             app.MouseEditObject(20, 10, true); app.FinishEdit(true); app.ResetScene();
@@ -205,8 +268,16 @@ internal static class DemoTests
         app.SetStatus("ready"); Check(app.StatusText.StartsWith("ready\nWin activates"), "status retains connection and modes");
         app.SetDiagnostics(Presentation(app), true);
         Check(app.DiagnosticFrame!.Segments.Count == 4 && app.DiagnosticFrame.Markers.Count == 1, "full diagnostic presentation retained");
-        app.ShowPivot(new Vec3(100, 100, 100)); Near(app.Bounds().SizeX, 6.9, "pivot excluded from bounds");
-        app.ShowPivot(null); Check(app.Pivot == null, "pivot cleanup");
+        app.ShowMarkers(app, NavigationTarget.Camera, Markers(new Vec3(100, 100, 100), new Vec3(101, 100, 100))); Near(app.Bounds().SizeX, 6.9, "pivot excluded from bounds");
+        var adapter = new MyNavigationAdapter(app);
+        adapter.ShowNavigationMarkers(app, NavigationTarget.Camera, Markers(new Vec3(1,2,3), new Vec3(4,5,6)));
+        Near(app.Pivot!.Value, new Vec3(1,2,3), "feedback pivot");
+        Near(app.Anchor!.Value, new Vec3(4,5,6), "feedback anchor");
+        adapter.ShowNavigationMarkers(app, NavigationTarget.Camera, Markers(new Vec3(1,2,3)));
+        Check(app.Anchor == null, "missing anchor clears ring");
+        adapter.ShowNavigationMarkers(app, NavigationTarget.Camera, Array.Empty<NavigationMarker>());
+        Check(app.Pivot == null && app.Anchor == null, "feedback cleanup");
+        Check(ReferenceEquals(new MyQueryCapture(app).Resolve("viewport.bounds"), NavigationQuery.Unavailable), "headless viewport unavailable");
         app.SetCamera(new CameraPoseValue(new Vec3(0, 0, 10), default, orthoExtent: 8));
         app.SetDiagnostics(null, false);
         double initialNear = app.NearPlane, initialFar = app.FarPlane;

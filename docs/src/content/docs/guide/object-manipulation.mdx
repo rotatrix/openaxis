@@ -82,7 +82,7 @@ The constructor passes `objectAdapter(app)` and an `objectObservation` callback 
 </TabItem>
 <TabItem label="C++">
 
-The integration passes a separate `MyObjectAdapter` through `options.object_adapter`. It captures the explicit edit target and operation generation; camera/object acknowledgement state remains independent.
+The integration passes a separate `MyObjectAdapter` through `options.object_adapter`. It captures the mesh and edit generation. Its `NavigationMarkerRenderer` callback copies the object markers for that edit and checks both values before clearing them. The camera adapter keeps its own markers and acknowledgement state.
 
 <Code lang="cpp" code={cppSource.slice(cppSource.indexOf('struct MyObjectAdapter'), cppSource.indexOf('struct MyOpenAxisIntegration')).trim()} />
 

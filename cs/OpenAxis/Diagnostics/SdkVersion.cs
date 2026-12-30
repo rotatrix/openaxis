@@ -4,5 +4,5 @@ namespace OpenAxis.EmbeddedDiagnostics
 namespace OpenAxis.Diagnostics
 #endif
 {
-    internal static class SdkVersion { internal const string Value = "1.0.0-rc.1"; }
+    internal static class SdkVersion { internal const string Value = "1.1.0"; }
 }

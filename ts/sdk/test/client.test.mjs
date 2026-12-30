@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { configureLogging } from "../dist/index.js";
 import { proof, trust } from "./authorization-helper.mjs";
 import { decode, encode } from "@msgpack/msgpack";
 import { ConnectionState, OpenAxisClient, PROTO_VERSION } from "../dist/index.js";
@@ -60,13 +62,54 @@ async function connect(listener = {}) {
   const connecting = client.connect();
   const socket = FakeWebSocket.instances.at(-1);
   socket.open();
-  assert.deepEqual(socket.sent[0], { type: "hello", proto: PROTO_VERSION, client_name: "test", sdk: { name: "openaxis-typescript", version: "1.0.0-rc.1" } });
+  const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+  assert.deepEqual(socket.sent[0], { type: "hello", proto: PROTO_VERSION, client_name: "test", sdk: { name: "openaxis-typescript", version } });
   assert.equal(client.state, ConnectionState.Connecting);
   socket.message({ type: "hello_ack", proto: PROTO_VERSION, server_name: "test-server" });
   await connecting;
   assert.equal(client.state, ConnectionState.Connected);
   return { client, socket };
 }
+
+test("marker styles follow successfully advertised capabilities on the current connection", async t => {
+  const seen = [];
+  const { client, socket } = await connect({ onNavigationMarkerStyles: snapshot => seen.push(snapshot) });
+  t.after(() => client.disconnect());
+  const snapshot = { type: "navigation.marker_styles", roles: { pivot: {
+    color: [7,8,9], inner_radius_px: 0, outer_radius_px: 2, outline_color: [0,0,0], outline_width_px: 1,
+  } } };
+  socket.message(snapshot);
+  assert.equal(client.markerStyles, undefined);
+  // The connection manager publishes metadata through the captured sender.
+  const send = client.captureNavigationSender();
+  send({ type: "capabilities", capabilities: ["navigation"] });
+  socket.message(snapshot);
+  assert.deepEqual(client.markerStyles, snapshot);
+  send({ type: "capabilities", capabilities: [] });
+  socket.message(snapshot);
+  client.sendCapabilities([]);
+  assert.deepEqual(seen, [snapshot, { type: "navigation.marker_styles", roles: {} }]);
+  assert.deepEqual(client.markerStyles.roles, {});
+  client.sendCapabilities(["navigation"]);
+  socket.message(snapshot);
+  assert.deepEqual(client.markerStyles, snapshot);
+  client.sendCapabilities([]);
+  socket.message(snapshot);
+  assert.deepEqual(client.markerStyles.roles, {});
+});
+
+test("withdrawal inside a marker listener supersedes the in-flight notification", async t => {
+  const { client, socket } = await connect();
+  t.after(() => client.disconnect());
+  client.addListener({ onNavigationMarkerStyles: ({ roles }) => {
+    if (Object.keys(roles).length) client.sendCapabilities([]);
+  } });
+  const seen = [];
+  client.addListener({ onNavigationMarkerStyles: ({ roles }) => seen.push(roles) });
+  client.sendCapabilities(["navigation"]);
+  socket.message({ type: "navigation.marker_styles", roles: { future: {} } });
+  assert.deepEqual(seen, [{}]);
+});
 
 test("connect waits for a validated hello_ack", async () => {
   const states = [];
@@ -101,17 +144,40 @@ test("disconnect after hello_ack cannot resurrect the retired socket", async () 
 });
 
 test("client declares an optional target in hello", async () => {
-  const client = trust(new OpenAxisClient({ clientName: "Inventor", clientVersion: "2.3.4", target: { pid: "18432", app: "Inventor", app_version: "2027.1" } }));
+  const metadata = JSON.parse(readFileSync(new URL("../../../fixtures/openaxis-1.0/logging.json", import.meta.url))).client_metadata;
+  const records = [];
+  const log = configureLogging("metadata", { sinks: [(_, message) => records.push(message)] });
+  assert.ok(!records[0].includes("unknown"));
+  const client = trust(new OpenAxisClient({ clientName: metadata.client_name, clientVersion: metadata.client_version, target: metadata.target }));
   const connecting = client.connect();
+  const declared = JSON.parse(records.at(-1).split("OpenAxis client metadata: ")[1]);
   const socket = FakeWebSocket.instances.at(-1);
   socket.open();
-  assert.deepEqual(socket.sent[0].target, { pid: "18432", app: "Inventor", app_version: "2027.1" });
+  assert.deepEqual(socket.sent[0], declared);
+  assert.deepEqual(socket.sent[0].target, metadata.target);
   assert.equal(socket.sent[0].client_version, "2.3.4");
   socket.message({ type: "hello_ack", proto: PROTO_VERSION, server_name: "test-server" });
   await connecting;
   await client.disconnect();
+  log.close();
   assert.throws(() => new OpenAxisClient({ clientName: "bad", target: { pid: 0 } }), /positive/);
   assert.throws(() => new OpenAxisClient({ clientName: "bad", target: {} }), /requires pid or app/);
+});
+
+test("failed attempts log their own metadata without invented versions", async () => {
+  const records = [];
+  const log = configureLogging("failed-metadata", { sinks: [(_, message) => records.push(message)] });
+  for (const clientName of ["first", "second", "first"]) {
+    const client = new OpenAxisClient({ clientName });
+    const connecting = client.connect();
+    const declared = JSON.parse(records.at(-1).split("OpenAxis client metadata: ")[1]);
+    assert.equal(declared.client_name, clientName);
+    assert.ok(!("client_version" in declared));
+    assert.ok(!("target" in declared));
+    FakeWebSocket.instances.at(-1).onerror();
+    await assert.rejects(connecting, /WebSocket error/);
+  }
+  log.close();
 });
 
 test("disconnect cancels an in-progress handshake", async () => {

@@ -1,5 +1,6 @@
 #pragma once
 #include "client.hpp"
+#include "markers.hpp"
 #include "diagnostics.hpp"
 #include <chrono>
 #include <any>
@@ -19,6 +20,11 @@ struct NavigationCapture {
     virtual Value resolve(const std::string &name) = 0;
     virtual std::optional<Pose> initial_observation() { return {}; }
 };
+struct NavigationMarkerRenderer {
+    virtual ~NavigationMarkerRenderer() = default;
+    virtual void show_navigation_markers(const NavigationContext &, NavigationTarget,
+                                         const std::vector<NavigationMarker> &) = 0;
+};
 struct NavigationAdapter {
     virtual ~NavigationAdapter() = default;
     virtual NavigationContext capture_context() = 0;
@@ -27,6 +33,7 @@ struct NavigationAdapter {
     virtual WriteResult apply_pose(const NavigationContext &, const NavigationPose &,
                                    const Value &navigation, std::optional<Vec3> pivot) = 0;
     virtual void show_pivot(const NavigationContext &, std::optional<Vec3>) {}
+
 };
 using NavigationObjectAdapter = NavigationAdapter;
 struct NavigationEvent {
@@ -46,6 +53,8 @@ struct NavigationOptions {
     NavigationObserver on_event;
     NavigationObjectAdapter *object_adapter = nullptr;
     std::function<std::optional<Pose>(const NavigationContext &)> observation, object_observation;
+    // Report an initial clear even when the native view is unavailable at connect.
+    bool reports_viewport_bounds = false;
 };
 struct Diagnostic {
     std::string event, target, detail;
@@ -64,10 +73,11 @@ class NavigationSession {
     void connection_changed();
     void receive(const Value &message);
     // All public methods run on the application thread. A scheduler defers
-    // drains and deadline checks. Without one, service update() regularly.
+    // drains and deadline checks.
     // Notifications coalesce and never manufacture input deltas.
     void native_camera_changed();
     void native_object_changed();
+    void viewport_changed();
     void context_changed();
     void check_context();
     // Call while host resources still exist; invalidates all scheduled work.

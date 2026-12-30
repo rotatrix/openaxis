@@ -3,7 +3,7 @@ name: SDK packages
 on:
   push:
     branches: [master]
-    tags: ['py/v*', 'ts/v*', 'cs/v*', 'cpp/v*']
+    tags: ['py/v*', 'ts/v*', 'cs/v*', 'cpp/v*', 'rotatrix-integration/v*']
   pull_request:
     branches: [master]
   workflow_dispatch:
@@ -12,7 +12,7 @@ on:
         description: SDK to build and check
         required: true
         type: choice
-        options: [python, typescript, csharp, cpp]
+        options: [python, typescript, csharp, cpp, rotatrix-integration]
 
 permissions:
   contents: read
@@ -36,11 +36,11 @@ jobs:
           REQUESTED_PACKAGE: ${{ inputs.package }}
         with:
           script: |
-            const packages = {py: 'python', ts: 'typescript', cs: 'csharp', cpp: 'cpp'};
+            const packages = {py: 'python', ts: 'typescript', cs: 'csharp', cpp: 'cpp', 'rotatrix-integration': 'rotatrix-integration'};
             const isRelease = context.eventName === 'push' && context.ref.startsWith('refs/tags/') && !context.payload.deleted;
-            let selected = ['python', 'typescript', 'csharp', 'cpp'];
+            let selected = ['python', 'typescript', 'csharp', 'cpp', 'rotatrix-integration'];
             if (isRelease) {
-              const match = /^refs\/tags\/(py|ts|cs|cpp)\/v([0-9][0-9A-Za-z.+-]*)$/.exec(context.ref);
+              const match = /^refs\/tags\/(py|ts|cs|cpp|rotatrix-integration)\/v([0-9][0-9A-Za-z.+-]*)$/.exec(context.ref);
               if (!match) throw new Error('Invalid package release tag');
               selected = [packages[match[1]]];
             } else if (context.eventName === 'workflow_dispatch') {
@@ -109,6 +109,9 @@ jobs:
       - name: Python SDK tests
         if: matrix.package == 'python'
         run: uv run --no-project --with pytest --with ./py/openaxis python -m pytest -c py/openaxis/pyproject.toml py/openaxis/tests
+      - name: Rotatrix integration kit tests
+        if: matrix.package == 'rotatrix-integration'
+        run: uv run --no-project --python 3.12 --with pytest --with ./py/rotatrix-integration python -m pytest py/rotatrix-integration/tests
       - name: TypeScript SDK tests
         if: matrix.package == 'typescript'
         run: pnpm -C ts/sdk test
@@ -164,7 +167,7 @@ jobs:
           item = manifest['packages'][package]
           assert item['checked'] is True, 'Local installation checks did not pass'
           assert item['version'] == os.environ['VERSION'], 'Wrong version'
-          prefixes = {'python': 'py', 'typescript': 'ts', 'csharp': 'cs', 'cpp': 'cpp'}
+          prefixes = {'python': 'py', 'typescript': 'ts', 'csharp': 'cs', 'cpp': 'cpp', 'rotatrix-integration': 'rotatrix-integration'}
           assert os.environ['GITHUB_REF'] == 'refs/tags/' + prefixes[package] + '/v' + item['version'], 'Wrong release tag'
           assert re.fullmatch(r'[0-9][0-9A-Za-z.+-]*', item['version']), 'Invalid version'
           files = []
@@ -175,7 +178,7 @@ jobs:
               assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, 'Artifact changed'
               files.append(path)
           assert set(p for p in root.rglob('*') if p.is_file()) == set(files) | {root / 'manifest.json'}
-          if package == 'python':
+          if package in ('python', 'rotatrix-integration'):
               assert len(files) == 2 and sum(p.suffix == '.whl' for p in files) == 1
               assert sum(p.name.endswith('.tar.gz') for p in files) == 1
           elif package == 'cpp':
@@ -202,10 +205,10 @@ jobs:
               throw new Error('Candidate tag moved; cancel this run and use the new tag run');
             }
       - name: Publish to PyPI with trusted publishing and attestations
-        if: env.PACKAGE == 'python'
+        if: env.PACKAGE == 'python' || env.PACKAGE == 'rotatrix-integration'
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
         with:
-          packages-dir: artifacts/python/
+          packages-dir: artifacts/${{ env.PACKAGE }}/
           attestations: true
       - if: env.PACKAGE == 'typescript'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -257,7 +260,7 @@ jobs:
         with:
           script: |
             const tag = process.env.RELEASE_TAG;
-            if (!/^(py|ts|cs|cpp)\/v[0-9][0-9A-Za-z.+-]*$/.test(tag) || context.ref !== `refs/tags/${tag}`) {
+            if (!/^(py|ts|cs|cpp|rotatrix-integration)\/v[0-9][0-9A-Za-z.+-]*$/.test(tag) || context.ref !== `refs/tags/${tag}`) {
               throw new Error('Invalid release tag');
             }
             // Never create or move a tag. Resolve annotated tags to the source commit.
@@ -274,7 +277,7 @@ jobs:
             const item = manifest.packages[process.env.PACKAGE];
             if (manifest.public_commit !== context.sha || item.version !== process.env.VERSION || !item.checked) throw new Error('Wrong release artifact');
             const files = Object.entries(item.files).map(([name, digest]) => {
-              if (!/^(python|typescript|csharp|cpp)\/[A-Za-z0-9_.+-]+$/.test(name)) throw new Error('Invalid artifact path');
+              if (!/^(python|typescript|csharp|cpp|rotatrix-integration)\/[A-Za-z0-9_.+-]+$/.test(name)) throw new Error('Invalid artifact path');
               const data = fs.readFileSync(`artifacts/${name}`);
               if (crypto.createHash('sha256').update(data).digest('hex') !== digest) throw new Error('Artifact changed');
               return {name: name.split('/')[1], data, digest};

@@ -29,6 +29,7 @@ public sealed partial class MyApplication
 {
     Font uiFont;
     bool ownsUiFont;
+    public ViewportSample? CurrentViewport { get; private set; }
     float fontHeightPerEm;
     public void Tick() { Dispatcher.Drain(); Rendering?.Invoke(this, EventArgs.Empty); }
     public void Await(Task task)
@@ -38,8 +39,10 @@ public sealed partial class MyApplication
     }
     public void OpenWindow()
     {
-        Raylib.SetConfigFlags(ConfigFlags.ResizableWindow | ConfigFlags.Msaa4xHint | ConfigFlags.HighDpiWindow);
+        // Keep the SDK event loop running so minimizing clears viewport bounds.
+        Raylib.SetConfigFlags(ConfigFlags.ResizableWindow | ConfigFlags.Msaa4xHint | ConfigFlags.HighDpiWindow | ConfigFlags.AlwaysRunWindow);
         Raylib.InitWindow(960, 720, "OpenAxis C# demo - raylib");
+        if (Raylib.IsWindowReady()) CurrentViewport = CaptureViewport();
         Raylib.SetExitKey(KeyboardKey.Null); // Escape cancels editing.
         Raylib.SetTargetFPS(60);
         var codepoints = Enumerable.Range(32, 224).Concat(new[] { 0x2013, 0x2014, 0x2022, 0x2192 }).ToArray();
@@ -59,6 +62,7 @@ public sealed partial class MyApplication
     }
     public void CloseWindow()
     {
+        CurrentViewport = null;
         if (ownsUiFont) Raylib.UnloadFont(uiFont);
         Raylib.CloseWindow();
     }
@@ -94,9 +98,21 @@ public sealed partial class MyApplication
         }
         return y + 12;
     }
+    static unsafe ViewportSample CaptureViewport()
+    {
+        if (Raylib.IsWindowMinimized()) return Viewport.Clear();
+        var handle = (IntPtr)Raylib.GetWindowHandle();
+        if (OperatingSystem.IsWindows()) return Viewport.FromHwnd(handle);
+        if (OperatingSystem.IsMacOS()) return Viewport.FromNSWindow(handle);
+        // Raylib 5.5 on Linux exposes a GLFW pointer, not an XID.
+        int w = Raylib.GetScreenWidth(), h = Raylib.GetScreenHeight();
+        return w > 0 && h > 0 ? Viewport.ClientRelative(new ViewportRect(0, 0, w, h)) : Viewport.Clear();
+    }
     public void PollInput()
     {
         Resize(Raylib.GetScreenWidth(), Raylib.GetScreenHeight());
+        var sample = CaptureViewport();
+        if (sample != CurrentViewport) { CurrentViewport = sample; ViewportChanged(); }
         bool focused = Raylib.IsWindowFocused();
         if (focused != IsActive) { IsActive = focused; if (!focused) EndDrag(); FocusChanged(); }
         var mouse = Raylib.GetMousePosition(); var pixel = new Point(mouse.X, mouse.Y);
@@ -164,7 +180,7 @@ public sealed partial class MyApplication
         // Flush before changing depth state; keep scene depth intact for the visible pass.
         Rlgl.DrawRenderBatchActive(); Rlgl.DisableDepthMask();
         Rlgl.DisableDepthTest();
-        Discs(80);
+        Discs(51);
         Rlgl.DrawRenderBatchActive(); Rlgl.EnableDepthTest();
         Discs(255);
         Rlgl.DrawRenderBatchActive(); Rlgl.EnableDepthMask();
@@ -172,22 +188,18 @@ public sealed partial class MyApplication
     void Discs(byte alpha)
     {
         var rotation = Rotation(Camera.RotationVector);
-        foreach (var pivot in new[] { Pivot, ObjectPivot })
-        if (pivot is Vec3 point && Project(point) != null)
+        double dpi = Raylib.GetWindowScaleDPI().Y * ViewHeight / Raylib.GetRenderHeight();
+        foreach (var marker in VisibleMarkers(NavigationTarget.Camera).Concat(VisibleMarkers(NavigationTarget.Object)))
         {
-            double scale = (Camera.OrthoExtent ?? -2 * CameraLocal(point).Z * Math.Tan(Camera.Fov!.Value / 2)) / ViewHeight;
+            var point = marker.Point;
+            if (Project(point) == null) continue;
+            var style = marker.Style;
+            double scale = dpi * (Camera.OrthoExtent ?? -2 * CameraLocal(point).Z * Math.Tan(Camera.Fov!.Value / 2)) / ViewHeight;
             var right = rotation.Rotate(new Vec3(1,0,0)); var up = rotation.Rotate(new Vec3(0,1,0));
-            for (int i = 0; i < 32; i++)
-            {
-                Vec3 Edge(double radius, double angle) => point + (right * Math.Cos(angle) + up * Math.Sin(angle)) * (radius * scale);
-                double a = i*Math.Tau/32, b = (i+1)*Math.Tau/32;
-                var innerA = Vector(Edge(4,a)); var innerB = Vector(Edge(4,b));
-                var outerA = Vector(Edge(5.5,a)); var outerB = Vector(Edge(5.5,b));
-                var black = new Color(0,0,0,(int)alpha);
-                Raylib.DrawTriangle3D(Vector(point), innerA, innerB, new Color(0,255,0,(int)alpha));
-                Raylib.DrawTriangle3D(innerA, outerA, outerB, black);
-                Raylib.DrawTriangle3D(innerA, outerB, innerB, black);
-            }
+            Color Ink((byte R,byte G,byte B) rgb) => new(rgb.R,rgb.G,rgb.B,alpha);
+            Vector3 Vertex((double X,double Y) p) => Vector(point+(right*p.X+up*p.Y)*scale);
+            foreach (var triangle in style.Triangles())
+                Raylib.DrawTriangle3D(Vertex(triangle.A),Vertex(triangle.B),Vertex(triangle.C),Ink(triangle.Color));
         }
     }
     static Color Tone(string tone, double opacity = 1)
@@ -207,6 +219,8 @@ public sealed partial class MyApplication
             if (ClipSegment(ref a, ref b) && Project(a) is Point start && Project(b) is Point end)
                 Raylib.DrawLineEx(Pixel(start), Pixel(end), (float)segment.Width, Tone(segment.Tone, segment.Opacity));
         }
+        foreach (var (box,x,y) in frame.BoxLabelPositions(p => Project(p) is Point q ? (q.X,q.Y) : null,ViewWidth,ViewHeight))
+            DrawText(box.Label,(int)x,(int)y-14,14,Tone(box.Tone));
         foreach (var marker in frame.Markers)
         {
             int x = (int)marker.X, y = (int)marker.Y;

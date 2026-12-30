@@ -5,23 +5,22 @@ description: Install a language SDK or integrate a pinned OpenAxis source checko
 
 Applies to **Navigation and Axis Streaming**.
 
-Use a versioned package when it contains the API your integration needs. For source
-integration, use a checkout pinned to a tested commit or release. Repository APIs
-may be newer than published packages; use documentation from the same revision.
+The examples below target **OpenAxis SDK 1.1.0**. If a package or tag is
+not yet available, use the matching [source checkout](#source-checkouts).
+Pin your integration to a version or commit you have tested.
 
-OpenAxis SDKs work with Rotatrix devices. Device verification is handled automatically.
-OpenAxis 1.0 and later require Rotatrix 1.6.0 or newer; see
+All four SDKs verify Rotatrix devices automatically. OpenAxis protocol 1.x
+requires Rotatrix 1.6.0 or newer. For driver-specific features, see
 [Rotatrix compatibility](/reference/language-support/#rotatrix-compatibility).
 
-Choose your language below. To work from the repository, [obtain a checkout](#source-checkouts).
 Checkout commands run from the OpenAxis repository root unless noted.
 
 ## Python
 
-Requires Python 3.11 or newer. Install the published prerelease:
+Requires Python 3.11 or newer.
 
 ```sh
-python -m pip install --pre openaxis
+python -m pip install openaxis==1.1.0
 ```
 
 For development against a source checkout:
@@ -42,7 +41,13 @@ The SDK targets .NET Framework 4.8 and .NET Standard 2.0 and produces one
 `OpenAxis` assembly. The reference raylib application's requirements are separate
 from the SDK's target frameworks.
 
-From your application's project directory, add a source reference:
+From your application's project directory, install the NuGet package.
+
+```sh
+dotnet add package OpenAxis --version 1.1.0
+```
+
+For development against a source checkout, use a project reference instead.
 
 ```sh
 dotnet add reference path/to/openaxis/cs/OpenAxis/OpenAxis.csproj
@@ -57,7 +62,7 @@ dependencies with the integration.
 Install the package:
 
 ```sh
-pnpm add @openaxis/sdk
+pnpm add --save-exact @openaxis/sdk@1.1.0
 ```
 
 Commit your lockfile. The client uses the runtime's WebSocket API; geometry and
@@ -94,7 +99,7 @@ set(OPENAXIS_BUILD_TESTS OFF CACHE BOOL "")
 set(OPENAXIS_BUILD_DEMO OFF CACHE BOOL "")
 FetchContent_Declare(openaxis
   GIT_REPOSITORY https://github.com/rotatrix/openaxis.git
-  GIT_TAG cpp/v1.0.0-rc.1
+  GIT_TAG cpp/v1.1.0
   SOURCE_SUBDIR cpp
 )
 FetchContent_MakeAvailable(openaxis)
@@ -106,7 +111,7 @@ for an exact content pin. `SOURCE_SUBDIR cpp` selects the SDK within the reposit
 
 ### Use a downloaded archive or checkout
 
-To manage the source yourself, download `openaxis-cpp-1.0.0-rc.1.tar.gz` from
+To manage the source yourself, download `openaxis-cpp-1.1.0.tar.gz` from
 the matching C++ [GitHub Release](https://github.com/rotatrix/openaxis/releases)
 and extract it into a directory such as `third_party/openaxis`. The archive
 contains a `cpp` directory; use that directory in `add_subdirectory` below.

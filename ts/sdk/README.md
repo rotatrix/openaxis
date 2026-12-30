@@ -1,6 +1,6 @@
 # @openaxis/sdk
 
-TypeScript client SDK for OpenAxis 1.0. The client requires a WebSocket runtime.
+TypeScript client SDK for OpenAxis protocol 1.1. The client requires a WebSocket runtime.
 
 ## Installation
 

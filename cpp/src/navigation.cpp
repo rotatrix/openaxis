@@ -1,4 +1,5 @@
 #include "scheduled_work.hpp"
+#include "callback_boundary.hpp"
 #include "session_state.hpp"
 #include "navigation_performance.hpp"
 #include <algorithm>
@@ -23,8 +24,13 @@ struct NavigationSession::Impl {
     detail::SessionState camera, object;
     detail::NavigationPerformance performance;
     NavigationContext context, object_context;
-    std::vector<std::pair<NavigationAdapter *, NavigationContext>> cleanup;
+    struct Cleanup { NavigationAdapter *host; NavigationContext captured; bool camera; };
+    std::vector<Cleanup> cleanup;
+    bool connected = true, viewport_pending = true, viewport_supported = false;
+    std::size_t viewport_version = 0;
     std::optional<Vec3> pivot, object_pivot;
+    std::optional<Vec3> anchor, object_anchor;
+    MarkerStyles styles;
     Value navigation;
     std::optional<detail::Accepted> deferred;
     std::int64_t last_gesture = -1;
@@ -46,6 +52,7 @@ struct NavigationSession::Impl {
             throw std::invalid_argument("invalid navigation options");
         if (collector)
             collector->bind(options.compare_camera, options.compare_object);
+        work.request();
     }
     void arm() {
         if (closed)
@@ -54,16 +61,16 @@ struct NavigationSession::Impl {
         if (object.deadline && (!next || *object.deadline < *next))
             next = object.deadline;
         work.at(next);
-        if (!queue.empty() || visuals_dirty || camera.ending)
+        if (!queue.empty() || visuals_dirty || camera.ending || viewport_pending)
             work.request();
     }
     void evidence(const std::string &event, const Value &v = {}, NavigationContext captured = {}) {
         if (collector)
-            try { collector->observe(event, v); } catch (...) {}
+            detail::invoke_callback("navigation collector", [&] { collector->observe(event, v); });
         if (!options.on_event)
             return;
         auto notify = [&](const std::string &name, const Value &values) {
-            try { options.on_event({name, values, captured}); } catch (...) {}
+            detail::invoke_callback("navigation.on_event", [&] { options.on_event({name, values, captured}); });
         };
         if (event == "correction") {
             auto name = v.value("stream", "camera") == "object" ? "object_correction_" : "correction_";
@@ -79,6 +86,7 @@ struct NavigationSession::Impl {
             if (owner.diagnostics)
                 owner.diagnostics({event, target, detail, camera.gesture});
         } catch (...) {
+            detail::report_callback_failure("navigation diagnostics");
         }
     }
     bool transmit(const Value &m) {
@@ -88,13 +96,77 @@ struct NavigationSession::Impl {
             return false;
         }
     }
+    void report_viewport() {
+        viewport_pending = false;
+        const auto version = viewport_version;
+        const auto token = camera.token();
+        const auto bound = context;
+        const auto sender = send;
+        auto current = [&] {
+            if (closed || !connected || version != viewport_version || token.epoch != camera.epoch) return false;
+            if (token.generation != camera.generation) { owner.viewport_changed(); return false; }
+            return true;
+        };
+        if (!connected) return;
+        Value value;
+        try {
+            const auto captured = bound.has_value() ? bound : adapter->capture_context();
+            if (!current()) return;
+            if (!captured.has_value()) {
+                if (viewport_supported) value = {{"bounds", nullptr}};
+            } else if (!adapter->is_current(captured)) {
+                if (bound.has_value() && current()) { owner.context_changed(); return; }
+                if (viewport_supported) value = {{"bounds", nullptr}};
+            } else {
+                if (!current()) return;
+                auto capture = adapter->begin_query(captured);
+                if (!current()) return;
+                if (capture) value = capture->resolve("viewport.bounds");
+                if (!current()) return;
+                if (!adapter->is_current(captured)) {
+                    if (bound.has_value() && current()) { owner.context_changed(); return; }
+                    value = nullptr;
+                }
+            }
+            if (!value.is_null()) value = viewport_bounds_value(value);
+        } catch (...) { detail::report_callback_failure("viewport capture"); value = nullptr; }
+        if (!current()) return;
+        if (value.is_null()) {
+            if (!viewport_supported && !options.reports_viewport_bounds) return;
+            value = {{"bounds", nullptr}};
+        }
+        viewport_supported = true;
+        value["type"] = "viewport.bounds";
+        if (bound.has_value() && camera.current(token)) value["gesture_id"] = *camera.gesture;
+        try { sender(value); } catch (...) { detail::report_callback_failure("viewport send"); }
+    }
+    static bool same_point(std::optional<Vec3> a, std::optional<Vec3> b) {
+        if (!a || !b) return !a && !b;
+        return a->x == b->x && a->y == b->y && a->z == b->z;
+    }
+    void show(NavigationAdapter &host, NavigationContext captured, bool cam,
+              std::optional<Vec3> point, std::optional<Vec3> secondary, bool point_only = true) {
+        detail::invoke_callback("navigation marker renderer", [&] {
+            if (auto *renderer = dynamic_cast<NavigationMarkerRenderer *>(&host)) {
+                std::vector<NavigationMarker> markers;
+                if (point) {
+                    markers.push_back({MarkerRole::Pivot, *point, styles.pivot});
+                    if (secondary && !same_point(point, secondary))
+                        markers.push_back({MarkerRole::Anchor, *secondary, styles.anchor});
+                }
+                renderer->show_navigation_markers(captured, cam ? NavigationTarget::Camera : NavigationTarget::Object, markers);
+            } else if (point_only) host.show_pivot(captured, point);
+        });
+    }
     void clear_visuals() {
-        if (context.has_value()) cleanup.emplace_back(adapter, context);
-        if (object_context.has_value()) cleanup.emplace_back(options.object_adapter, object_context);
+        if (context.has_value()) cleanup.push_back({adapter, context, true});
+        if (object_context.has_value()) cleanup.push_back({options.object_adapter, object_context, false});
         context.reset();
         object_context.reset();
         pivot.reset();
         object_pivot.reset();
+        anchor.reset();
+        object_anchor.reset();
         navigation = {};
         deferred.reset();
         if (!draining && !closed) {
@@ -109,7 +181,7 @@ struct NavigationSession::Impl {
         auto pending = std::move(cleanup);
         cleanup.clear();
         for (const auto &item : pending) {
-            try { if (item.first) item.first->show_pivot(item.second, {}); } catch (...) {}
+            if (item.host) show(*item.host, item.captured, item.camera, {}, {});
         }
     }
     void cancel(const std::string &reason) {
@@ -120,6 +192,7 @@ struct NavigationSession::Impl {
         camera.cancel(camera.token(), reason);
         object.cancel(object.token(), reason);
         clear_visuals();
+        if (reason == "context_changed") owner.viewport_changed();
         if (id) {
             evidence("cancelled", {{"gesture_id", *id}, {"reason", reason}});
             evidence("gesture_finished", {{"gesture_id", *id}, {"reason", reason}});
@@ -254,6 +327,7 @@ struct NavigationSession::Impl {
                     if (perf) perf->applied(started, options.clock(), result.success, received_at);
                 }
             } catch (...) {
+                detail::report_callback_failure("navigation apply_pose");
             }
             bool current = valid(accepted.token);
             e = state.complete(e.write, !cam || options.observation ? result.realized : std::optional<Pose>{},
@@ -293,6 +367,7 @@ struct NavigationSession::Impl {
             reject();
             return;
         }
+        const auto viewport_capture = viewport_version;
         double started = options.clock();
         auto info = params;
         info["request_id"] = m["id"];
@@ -323,6 +398,7 @@ struct NavigationSession::Impl {
                         }
                     }
                     if (item.facts) value = item.facts->resolve(name);
+                    if (name == "viewport.bounds" && !value.is_null()) value = viewport_bounds_value(value);
                     if (!value.is_null() && name == (cam ? "camera.pose" : "object.pose"))
                         item.supplied = pose_from(value, cam);
                 }
@@ -363,6 +439,11 @@ struct NavigationSession::Impl {
                 (cam ? camera : object).query(token, initial, true, true, true);
             }
         }
+        const bool viewport_first = result.contains("first") && result["first"].is_object() && result["first"].value("name", "") == "viewport.bounds";
+        if (viewport_capture != viewport_version) {
+            result["values"].erase("viewport.bounds");
+            if (viewport_first) result["first"] = nullptr;
+        } else if (result["values"].contains("viewport.bounds") || viewport_first) viewport_supported = true;
         if (!respond({{"type", "response"}, {"id", m["id"]}, {"result", result}}) && scoped) {
             cancel("query_send_failed");
             return;
@@ -387,6 +468,16 @@ struct NavigationSession::Impl {
             return;
         }
         auto token = camera.token();
+        if (type == "navigation.marker_styles") {
+            for (bool cam : {true, false}) {
+                if (!valid(token) || camera.ending) return;
+                const auto &bound = cam ? context : object_context;
+                const auto &point = cam ? pivot : object_pivot;
+                if (bound.has_value() && point)
+                    show(*(cam ? adapter : options.object_adapter), bound, cam, point, cam ? anchor : object_anchor, false);
+            }
+            return;
+        }
         if (!camera.gesture || !m.contains("gesture_id") ||
             integer(m["gesture_id"]) != *camera.gesture || !valid(token)) {
             if (m.contains("gesture_id"))
@@ -400,20 +491,18 @@ struct NavigationSession::Impl {
             if (!(cam ? context : object_context).has_value()) return;
             if (queued.pose) apply(*queued.pose, cam);
         } else if (type == "camera.pivot" || type == "object.pivot") {
-            auto point = vector_from(m.at("point"));
-            if (type == "camera.pivot") {
-                pivot = point;
-                try {
-                    if (context.has_value()) adapter->show_pivot(context, point);
-                } catch (...) {
-                }
-            } else {
-                object_pivot = point;
-                try {
-                    if (object_context.has_value()) options.object_adapter->show_pivot(object_context, point);
-                } catch (...) {
-                }
-            }
+            const bool cam = type == "camera.pivot";
+            const auto &bound = cam ? context : object_context;
+            if (!bound.has_value()) return;
+            auto &primary = cam ? pivot : object_pivot;
+            auto &secondary = cam ? anchor : object_anchor;
+            const auto point = vector_from(m.at("point"));
+            const auto next = m.contains("anchor") && !m["anchor"].is_null()
+                ? std::optional<Vec3>{vector_from(m["anchor"])} : std::nullopt;
+            const bool anchor_only = same_point(primary, point) && !same_point(secondary, next);
+            primary = point;
+            secondary = next;
+            show(*(cam ? adapter : options.object_adapter), bound, cam, primary, secondary, !anchor_only);
         } else if (type == "navigation.state") {
             navigation = m;
             evidence("navigation_state", {{"state", m}});
@@ -437,6 +526,20 @@ struct NavigationSession::Impl {
     void receive(const Value &m) {
         auto entry_token = camera.token();
         try {
+            if (m.is_object() && m.value("type", Value{}) == "navigation.marker_styles") {
+                if (!connected || !m.contains("roles") || !m["roles"].is_object()) return;
+                const auto next = resolve_marker_styles(m["roles"]);
+                if (styles == next) return;
+                styles = next;
+                if (camera.gesture && !camera.ending && (pivot || object_pivot)) {
+                    queue.erase(std::remove_if(queue.begin(), queue.end(), [](const Queued &q) {
+                        return q.message.at("type") == "navigation.marker_styles";
+                    }), queue.end());
+                    queue.push_back({{{"type", "navigation.marker_styles"}}, {}, camera.epoch});
+                    work.request();
+                }
+                return;
+            }
             validate_message(m);
             if (m.at("type") == "motion_start") {
                 auto id = integer(m["gesture_id"]);
@@ -529,7 +632,7 @@ struct NavigationSession::Impl {
             const auto queries = static_cast<std::size_t>(std::count_if(queue.begin(), queue.end(),
                 [&](const Queued &item) { return query(item.message); }));
             const auto work_count = static_cast<std::size_t>(std::count_if(queue.begin(), queue.end(), [&](const Queued &item) {
-                return !pose(item.message);
+                return !pose(item.message) && item.message.at("type") != "navigation.marker_styles";
             }));
             if ((query(m) && queries + active_queries >= options.max_queries) ||
                 (!pose(m) && work_count >= options.max_work)) {
@@ -572,6 +675,9 @@ struct NavigationSession::Impl {
             draining = true;
             clear_host_visuals();
             draining = false;
+        }
+        if (viewport_pending) {
+            draining = true; report_viewport(); draining = false;
         }
         if (!queue.empty()) {
             draining = true;
@@ -635,6 +741,7 @@ struct SessionListener : OpenAxisListener {
     void on_state_change(ConnectionState value) override { state(value); }
     void on_motion_start(std::int64_t id) override { receive({{"type", "motion_start"}, {"gesture_id", id}}); }
     void on_motion_end(std::int64_t id) override { receive({{"type", "motion_end"}, {"gesture_id", id}}); }
+    void on_navigation_marker_styles(const NavigationMarkerStyles &styles) override { receive(message_value(styles)); }
     void on_camera_pose(const CameraPose &value) override { receive(message_value(value)); }
     void on_object_pose(const ObjectPose &value) override { receive(message_value(value)); }
     void on_camera_pivot(const CameraPivot &value) override { receive(message_value(value)); }
@@ -653,15 +760,21 @@ NavigationSession::NavigationSession(OpenAxisClient &client, NavigationAdapter &
     attach(client);
 }
 void NavigationSession::attach(OpenAxisClient &client) {
+    impl_->connected = client.state() == ConnectionState::Connected;
+    impl_->viewport_pending = impl_->connected;
     auto listener = std::make_shared<SessionListener>();
     listener->receive = [this](const Value &message) { receive(message); };
     listener->state = [this, &client](ConnectionState state) {
+        impl_->connected = state == ConnectionState::Connected;
         impl_->send = state == ConnectionState::Connected ? client.capture_navigation_sender()
                                                         : Sender([](const Value &) { return false; });
         connection_changed();
     };
     impl_->detach = client.attach_navigation(listener);
-    if (client.state() == ConnectionState::Connected) listener->state(client.state());
+    if (client.state() == ConnectionState::Connected) {
+        listener->state(client.state());
+        receive(message_value(client.marker_styles()));
+    }
 }
 NavigationSession::~NavigationSession() { close(); }
 void NavigationSession::close() {
@@ -670,6 +783,7 @@ void NavigationSession::close() {
         return;
     s.performance.finish("closed", s.options.clock());
     s.closed = true;
+    s.viewport_pending = false; ++s.viewport_version;
     if (s.detach) { s.detach(); s.detach = {}; }
     s.work.reset();
     s.queue.clear();
@@ -703,6 +817,11 @@ void NavigationSession::check_context() {
     s.work.request();
 }
 void NavigationSession::context_changed() { cancel("context_changed"); }
+void NavigationSession::viewport_changed() {
+    auto &s = *impl_;
+    if (s.closed) return;
+    ++s.viewport_version; s.viewport_pending = s.connected; s.work.request();
+}
 bool NavigationSession::active() const { return impl_->camera.gesture && !impl_->camera.ending; }
 void NavigationSession::receive(const Value &m) {
     if (!impl_->closed) {
@@ -728,6 +847,8 @@ void NavigationSession::connection_changed() {
     s.camera.connection();
     s.object.connection();
     s.last_gesture = -1;
+    s.styles = {};
+    ++s.viewport_version; s.viewport_supported = false; s.viewport_pending = s.connected;
     s.queue.clear();
     s.clear_visuals();
     if (previous) s.evidence("gesture_finished", {{"gesture_id", *previous}, {"reason", "connection_changed"}});

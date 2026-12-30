@@ -17,8 +17,10 @@ native files, including when imported in Node.
 ## Configure your integration
 
 Configure the logger before starting the client or navigation session. Choose a
-stable lowercase client identifier, such as `my-app`, and supply your integration's
-version. The SDK provides its own version automatically. These illustrative
+stable lowercase client identifier, such as `my-app`. The SDK provides its own
+version automatically and logs the client's handshake metadata before each
+connection attempt, including the integration and host application versions
+already supplied to the client. No separate logger version is needed. These illustrative
 startup snippets add a host message and a console mirror.
 
 <Tabs syncKey="sdk-language">
@@ -28,7 +30,7 @@ startup snippets add a host message and a console mirror.
 from openaxis.logging import configure_logging
 
 log = configure_logging(
-    "my-app", client_version="2.3.4",
+    "my-app",
     sinks=[lambda level, message: print(f"{level}: {message}")],
 )
 log.info("Integration started")
@@ -42,7 +44,7 @@ See the [Python reference integration](/source/python_demo_3d_app/integration.py
 ```csharp
 using OpenAxis.Diagnostics;
 
-var log = DiagnosticLog.Configure("my-app", clientVersion: "2.3.4");
+var log = DiagnosticLog.Configure("my-app");
 log.Message += (level, message) => Console.WriteLine($"{level}: {message}");
 log.Write("info", "Integration started");
 ```
@@ -57,7 +59,7 @@ import { configureLogging } from "@openaxis/sdk";
 
 Applies to **Navigation and Axis Streaming**.
 
-const log = configureLogging("my-app", { clientVersion: "2.3.4" });
+const log = configureLogging("my-app");
 log.write("info", "Integration started");
 ```
 
@@ -72,7 +74,7 @@ See the [TypeScript reference integration](/source/typescript_demo_3d_app/integr
 #include <openaxis/logging.hpp>
 #include <iostream>
 
-auto log = openaxis::DiagnosticLog::configure("my-app", {}, "2.3.4");
+auto log = openaxis::DiagnosticLog::configure("my-app");
 log->sinks.push_back([](const std::string &level, const std::string &message) {
     std::clog << level << ": " << message << '\n';
 });
@@ -100,8 +102,14 @@ Set `ROTATRIX_LOG_DIR` before startup when you need a known directory for a test
 Check that the host sandbox and Rotatrix can both access it. Browser messages
 appear in the console or your configured sink.
 
-Read the session header to identify the SDK and integration versions, then
-look for your host message and connection events. For record syntax, file naming,
+Read the session header to identify the SDK. The `OpenAxis client metadata:`
+record contains the same JSON fields as the outgoing `hello`, including any
+`client_version` and `target.app_version`. It is emitted before networking, so
+failed attempts also identify the client. Missing versions are omitted.
+Each attempt has its own record, including reconnects and different clients
+sharing one logger. Existing explicit logger version arguments still work;
+they only describe the logger header and do not override connection metadata.
+For record syntax, file naming,
 rotation and retention, use the [logging contract](/reference/sdk-logging/).
 Keep slow UI sinks off the calling thread by enqueueing their work.
 

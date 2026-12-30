@@ -1,7 +1,10 @@
 # OpenAxis Protocol Specification
 
-* **Status:** OpenAxis 1.0 Release Candidate 1
-* **Date:** 2026-09-10
+* **Specification revision:** OpenAxis protocol 1.1
+* **Date:** 2026-11-06
+* **Wire identifier:** `openaxis/1.0`.
+* **SDK contracts:** See
+  [Navigation adapter contracts](docs/src/content/docs/reference/navigation-hosts.mdx).
 * **Integration scope:** Compatible application clients. Applicable server
   rights are reserved; document reuse is dual-licensed under ELv2 or GPLv3 (see [Legal Notice](#legal-notice)).
 
@@ -50,7 +53,7 @@ does not standardize the server policy that selects profiles, navigation modes,
 pivot priorities, or mappings; it standardizes the messages through which that
 policy observes an application and controls supported targets.
 
-OpenAxis 1.0 is designed for trusted local-machine use. Remote deployment,
+The protocol is designed for trusted local-machine use. Remote deployment,
 cross-machine discovery, user authentication, and authorization are outside its
 scope. The security consequences of that limited deployment model are stated
 in Section 12.
@@ -171,7 +174,7 @@ Unknown RPC methods receive an `unsupported` response instead. This is the
 primary forward-compatibility rule: new optional facts and server functions do
 not require changes to unrelated clients.
 
-OpenAxis 1.x MAY add optional fields, message types, RPC methods, query names,
+OpenAxis protocol 1.x MAY add optional fields, message types, RPC methods, query names,
 capabilities, commands, and axis names under those rules. It MUST NOT change
 the meaning or required shape of a 1.0 item. Such a change requires a new major
 protocol version.
@@ -184,7 +187,7 @@ minor revisions add backward-compatible extensions; major revisions change
 existing wire requirements or semantics incompatibly. SDK package versions
 evolve independently of these specification revisions.
 
-`openaxis/1.0` identifies the OpenAxis 1.x wire-compatibility series.
+`openaxis/1.0` identifies the OpenAxis protocol 1.x wire-compatibility series.
 Backward-compatible specification revisions MUST retain this identifier. A new
 identifier is used only for a wire-incompatible major revision (for example,
 `openaxis/2.0`). SDK package versions and specification minor revisions are
@@ -483,8 +486,8 @@ request for background control.
 | State | Entered by | Permitted activity | Leaves by |
 |---|---|---|---|
 | Awaiting hello | WebSocket opens | Client sends only `hello`. | Accepted `hello` enters Idle; rejection or transport loss enters Closed. |
-| Idle | `hello_ack` or completed gesture | Context declarations, subscriptions, heartbeats, `viewport.settled`, and RPC without gesture-scoped Navigation output. | `motion_start` enters Gesture active. |
-| Gesture active | `motion_start` | Context declarations and `viewport.settled` remain permitted. Axis frames may stream immediately; Navigation queries and ready target streams may proceed independently. | A new `motion_start` atomically replaces the active gesture; the matching `motion_end` enters Idle; connection loss enters Closed. |
+| Idle | `hello_ack` or completed gesture | Context declarations, subscriptions, heartbeats, `viewport.settled`, `viewport.bounds`, and RPC without gesture-scoped Navigation output. | `motion_start` enters Gesture active. |
+| Gesture active | `motion_start` | Context declarations, `viewport.settled` and `viewport.bounds` remain permitted. Axis frames may stream immediately; Navigation queries and ready target streams may proceed independently. | A new `motion_start` atomically replaces the active gesture; the matching `motion_end` enters Idle; connection loss enters Closed. |
 | Closed | WebSocket closes | No protocol activity. | New WebSocket connection. |
 
 Within an active gesture, each Navigation target is independently **waiting**
@@ -556,7 +559,7 @@ The server's logical coordinate convention is right-handed: `+x` right, `+y`
 up, and `-z` forward. The server applies the user's device calibration, axis
 mapping, and gains before streaming.
 
-OpenAxis 1.0 standardizes six logical rate axes:
+The protocol standardizes six logical rate axes:
 
 - `tx`, `ty`, `tz`: ball rates mapped to logical translation controls
 - `rx`, `ry`, `rz`: ball rates mapped to logical rotation controls
@@ -837,6 +840,7 @@ names: they remain entirely on the server.
 | `camera.pose` | `{t, r, fov}` or `{t, r, ortho_extent}` | Required for camera navigation and as view reference for object navigation. |
 | `viewport.aspect` | Positive width-to-height ratio | Required when queried for `viewspace.2d`; otherwise optional. Completes the viewport projection without introducing pixel units. |
 | `viewport.cursor` | `{x, y}` normalized viewport coordinates | Optional; cursor position within the renderable camera viewport. Omit when outside or unavailable. |
+| `viewport.bounds` | Viewport snapshot defined in Section 8.11, without `type` or `gesture_id` | Optional; viewport position and size. Aspect ratio is derived from width/height. |
 | `navigation.translation_scale` | Positive finite number in client world units | Optional; application-provided translation scale, principally for `free_camera`. |
 | `navigation.preferences` | `{lock_roll?, lock_translation_plane?}` booleans | Optional client preferences for free-camera constraints; explicit server policy may override either value. |
 | `object.pose` | `{t, r}` | Required when manipulating the current logical object target. |
@@ -846,10 +850,10 @@ names: they remain entirely on the server.
 | `camera.view_target` | World-space vec3 | Optional. |
 | `scene.cursor` | World-space vec3, e.g. Blender's 3D cursor | Optional. |
 | `sketch.plane` | `{origin, normal, x_axis?}` in world space | Optional; active drawing plane. |
-| `pick.cursor.selection` | `{point, bounds?}` | Optional; nearest visible cursor pick restricted to selected geometry. |
-| `pick.viewport_center.selection` | `{point, bounds?}` | Optional; nearest visible viewport-center pick restricted to selected geometry. |
-| `pick.cursor` | `{point, bounds?}` | Optional; nearest visible cursor pick. |
-| `pick.viewport_center` | `{point, bounds?}` | Optional; nearest visible viewport-center pick. |
+| `pick.cursor.selection` | `{point, bounds?, bounds_path?}` | Optional; nearest visible cursor pick restricted to selected geometry. |
+| `pick.viewport_center.selection` | `{point, bounds?, bounds_path?}` | Optional; nearest visible viewport-center pick restricted to selected geometry. |
+| `pick.cursor` | `{point, bounds?, bounds_path?}` | Optional; nearest visible cursor pick. |
+| `pick.viewport_center` | `{point, bounds?, bounds_path?}` | Optional; nearest visible viewport-center pick. |
 
 For mapping native world conventions, see
 [Coordinates and camera poses](docs/src/content/docs/concepts/coordinates.md).
@@ -883,7 +887,7 @@ relative to `world.orientation.up`.
 translation remain parallel to the ground plane perpendicular to that up
 direction. They are user preferences, not authoritative constraints. For
 refreshing facts after native preference changes, see
-[Settings and controls](docs/src/content/docs/recommendations/settings-and-controls.md).
+[Settings and controls](docs/src/content/docs/guide/settings-and-controls.md).
 
 `document.id` is intentionally not a revision or epoch. When it changes, the
 server clears document-scoped state such as last-used and locked camera pivots.
@@ -905,6 +909,39 @@ through a new query. Within the applicable candidate set, back faces of closed
 solids should not win through foreground geometry. For native hit testing and
 construction-plane support, see
 [Choosing a native picking operation](docs/src/content/docs/guide/picking-pivots.mdx#choosing-a-native-picking-operation).
+
+#### 8.2.1. `bounds_path`
+
+The optional `bounds_path` field describes the picked geometry's
+enclosing hierarchy. It accompanies `point` and the single object/body `bounds`:
+
+```json
+{
+  "point": [0, 0, 0],
+  "bounds": { "min": [-2, -2, -2], "max": [2, 2, 2] },
+  "bounds_path": [
+    { "bounds": { "min": [-1, -1, -1], "max": [1, 1, 1] } },
+    { "bounds": { "min": [-2, -2, -2], "max": [2, 2, 2] } },
+    { "bounds": { "min": [-10, -10, -10], "max": [10, 10, 10] } }
+  ]
+}
+```
+
+Entries require a world-space `bounds` AABB, ordered from the most specific
+available subobject through enclosing ancestors of the same picked instance
+and query snapshot. Partial paths and repeated-size ancestor boxes are allowed;
+unrelated enclosing boxes/siblings are not ancestry. Unknown entry fields are
+ignored. No persistent subobject ID is required for this snapshot-based use.
+
+Missing/empty paths fall back to existing bounds. Clients SHOULD retain legacy
+`bounds` when its original meaning can be satisfied. Old servers ignore the new
+field; new servers MUST accept old-style picks. Selection filtering still applies
+to the hit; reporting an ancestor does not select its unselected descendants.
+The server chooses the pivot. It can use the path to find a component within
+the picked hierarchy and use that component's bounds center as the pivot for
+rotation in the viewport. Clients may omit the path when hierarchy information
+is unavailable. Collect it only for a requested pick, preserving ordered-first
+short-circuit behavior.
 
 ### 8.3. `viewport.settled` (Client → Server)
 
@@ -1086,6 +1123,85 @@ Reports the server-selected pivot for rendering and for server-driven movement
 such as recenter-on-pan. Clients return candidates through `navigation.query`;
 they do not select or send the authoritative pivot.
 
+<a id="811-pivot-feedback"></a>
+
+Pose application must not depend on rendering feedback. See the
+[SDK visual-feedback guide](docs/src/content/docs/guide/navigation-markers.mdx#pivot-marker-appearance)
+for marker presentation recommendations.
+
+#### 8.7.1. `anchor`
+
+Both pivot messages MAY carry a separate navigation reference called `anchor`.
+For Orbit, `point` is the orbit center and `anchor` can be the point used for
+zoom. Either reference can lie in empty space. The server publishes an anchor
+only when navigation uses that reference. Pick facts continue to describe hits.
+
+```json
+{
+  "type": "camera.pivot",
+  "gesture_id": 73,
+  "point": [1, 2, 3],
+  "anchor": [1.1, 2.2, 3.3]
+}
+```
+
+`anchor` is OPTIONAL and is either a finite world-space vec3 in the same
+coordinate system as `point`, or null. Missing and null both mean no authoritative
+anchor in this snapshot. Each snapshot replaces the previous pair.
+`point` remains REQUIRED and retains its existing meaning. The server MUST send
+the complete pair when either reference changes, including anchor-only changes
+and accepted asynchronous repicks. Sending unchanged snapshots is permitted.
+
+A supporting client MUST accept or reject the pair together under the existing
+gesture/context checks. It MUST NOT display an anchor from an old gesture with
+a pivot from the new one. Gesture end, cancellation, replacement, connection
+loss, or target invalidation retires both display references. A rendering failure
+MUST NOT prevent pose application. A local pick result is only a candidate;
+clients MUST NOT display it as the authoritative anchor before server feedback.
+
+Old clients ignore the added field and continue processing `point`. New clients
+receiving a 1.0 pivot clear any prior anchor. No additional capability is
+needed for this optional feedback. “Pivot” does not itself select a camera mode;
+this extension does not require free-camera navigation to start producing pivots
+or change the existing camera-application contract.
+
+#### 8.7.2. `navigation.marker_styles` (Server → Client)
+
+On acquisition of the existing `navigation` capability and whenever the effective
+styles change, the server sends one connection-wide snapshot, including at rest.
+
+```json
+{"type":"navigation.marker_styles","roles":{"anchor":{"color":[0,255,255],"inner_radius_px":8,"outer_radius_px":10,"outline_color":[0,0,0],"outline_width_px":1}}}
+```
+
+`roles` MUST be a map. Ignore an invalid envelope and keep the previous styles.
+A valid snapshot replaces all customizations. Ignore unknown roles and extra fields.
+An omitted or malformed known role uses its standard style. Use standard styles
+before the first notification and discard the snapshot on capability withdrawal
+or disconnect. Redraw visible markers on a style change using current references
+in each bound target. Camera and object markers have independent lifetimes.
+
+| Role | sRGB color | Inner radius | Outer radius | Outline width |
+| --- | --- | ---: | ---: | ---: |
+| `pivot` | [0,255,0] | 0 | 4 | 1.5 |
+| `anchor` | [0,255,255] | 2.5 | 4.5 | 1 |
+| `rail_target` | [255,255,255] | 0 | 4 | 1.5 |
+
+Each customized role requires all five fields shown above. Both colors are
+three integer sRGB components in [0,255]. Default outlines are black. All
+dimensions are absolute finite logical display pixels, with
+`0 <= inner_radius_px < outer_radius_px` and `outline_width_px >= 0`. Outline
+extends outside the colored band at both boundaries, clamped at the center.
+A disc has no inner outline. Optional `shape` is `radial` (the default for a
+customized role) or `crosshair`. The standard anchor uses `crosshair`. Draw four
+axis-aligned rectangular ticks one logical pixel wide, from inner to outer radius
+along each axis. Outline their union by expanding each rectangle by the outline
+width on all sides and placing the fill over it. Style never establishes a reference point.
+
+Render at the projected world point. Suppress the anchor only when both world
+points coincide. An opaque overlay or per-fragment fading behind scene geometry
+is supported. See the [bitmap contract and appearance guide](docs/src/content/docs/guide/navigation-markers.mdx).
+
 ### 8.8. `object.pose` (Either direction)
 
 ```javascript
@@ -1110,7 +1226,7 @@ group; `t` is its transform origin and `r` is its orientation. When answering
 the initial query, the client binds that target to the gesture. `object.bounds`
 describes the same target. If the target changes, the client MUST stop applying
 the gesture and send `motion_cancel`. Independently transformed multiple-object
-output is outside OpenAxis 1.0 unless the client exposes those objects as one
+output is outside the protocol unless the client exposes those objects as one
 logical rigid group.
 
 ### 8.9. `object.delta` (Client → Server)
@@ -1140,22 +1256,141 @@ object pivot.
 }
 ```
 
-Reports the server-selected object pivot. Object facts and candidates use the
-same query mechanism.
+Reports the server-selected object pivot. Optional `anchor` has the same full-snapshot and clearing semantics as in `camera.pivot`, scoped to the bound object. Object facts and candidates use the
+same query mechanism. As with `camera.pivot`, pose application must not depend
+on rendering feedback.
 
 Camera and object pose streams are independent and MAY be active together. A
 client's object-interaction tag does not force object-only output; server policy
 and axis mappings may continue camera control, select object control, or drive
 both simultaneously.
 
-### 8.11. Pivot feedback
+### 8.11. `viewport.bounds` (Client → Server)
 
-Pivot feedback uses the authoritative point from `camera.pivot` or `object.pivot`.
-Pose application must not depend on the ability to render feedback.
+The client reports the viewport's position and size so the server can place UI
+relative to it on screen. Bounds are desktop-relative or client-relative; the
+latter require a window-manager adapter to determine on-screen position. The
+server derives the navigation aspect ratio from the bounds' width/height.
+Reporting bounds does not imply that an external overlay or native window lookup
+is available.
 
-Marker appearance, depth behavior, sizing, and lifecycle guidance are maintained
-in the [SDK visual-feedback guide](docs/src/content/docs/recommendations/pivot-appearance.md#pivot-marker-appearance).
-These are integration presentation recommendations, not wire-protocol requirements.
+Expose the same snapshot through the optional `viewport.bounds` query fact and
+client-to-server notification. Notifications are permitted after `hello_ack`,
+while idle or during a gesture, and receive no RPC response. This JSON example
+uses Section 3's binary MessagePack framing on the wire:
+
+```json
+{
+  "type": "viewport.bounds",
+  "gesture_id": 73,
+  "bounds": {
+    "coordinate_space": "client-relative",
+    "window": {
+      "kind": "wayland-ext-foreign-toplevel",
+      "id": "example-toplevel-identifier"
+    },
+    "rect": { "x": 240, "y": 96, "width": 1200, "height": 800 }
+  }
+}
+```
+
+`bounds` is required and contains the placement value below, or null when
+unavailable. Include `gesture_id` for the active bound gesture; omit it for idle
+placement. The query fact's value is `{ "bounds": ... }` under
+`result.values["viewport.bounds"]`, inheriting the request's scope.
+The connection reports one current viewport; view changes follow existing
+context and gesture rules.
+
+Continue answering `viewport.aspect` when queried, using the same renderable
+width/height. It remains
+available to older peers and as a fallback when bounds cannot be reported.
+Unavailable bounds clear placement without clearing a separately queried aspect.
+
+#### 8.11.1. Coordinates and window identity
+
+`bounds` requires `coordinate_space` and `rect`, with optional `window`.
+The rectangle contains finite x/y and positive width/height, permits fractions
+and negative origins, and uses continuous edges with right/bottom excluded.
+Describe the full renderable area, excluding application chrome, not its monitor
+intersection. An unknown origin MUST NOT be replaced with zero.
+
+| Coordinate space | Reference |
+| --- | --- |
+| `desktop-relative` | Native desktop origin, normalized as specified below. |
+| `client-relative` | Top-level window's client-area top-left. |
+
+Both use x right/y down. Units are defined by the native window system for both
+spaces; they are not selected by the application or its toolkit:
+
+| Window system | Units | Desktop origin |
+| --- | --- | --- |
+| Windows | Unvirtualized pixels; convert DPI-virtualized coordinates before reporting. | Primary monitor's top-left. |
+| macOS | AppKit points, not backing-buffer pixels. | Primary screen's top-left. From an AppKit screen rectangle: x = minX, y = primary.frame.maxY − rect.maxY; dimensions unchanged. |
+| X11 | X server pixels, which need not be panel pixels under display transforms. | Root window's top-left; requires the same X server/root. |
+| Wayland | Surface logical units, not backing-buffer pixels. | Not defined by this contract; report `client-relative` bounds. |
+
+Use the window system of the reported window: an XWayland window follows the
+X11 row. The receiver resolves this from the local desktop session and window
+reference; if ambiguous, placement remains unresolved.
+
+The client area includes application-drawn headers, toolbars and panels, whose
+sizes contribute to the viewport offset. It excludes window-manager decorations
+and shadow padding. Both adapters MUST normalize their native geometry to this
+reference. Do not add an outer-frame origin directly to a client-area offset.
+DPI/toolkit conversions stay in native adapters; no DPI field is transmitted.
+
+`window` requires non-empty `kind` and `id` strings. Standard kinds are
+`win32-hwnd`, `x11-xid`, `macos-window-number` (canonical unsigned decimal IDs in
+their native valid ranges), and `wayland-ext-foreign-toplevel` (the exported
+`ext_foreign_toplevel_handle_v1.identifier`, not a local object number/pointer).
+Native window-reference availability depends on the toolkit and compositor.
+Coordinate spaces and ID namespaces are independent extensible strings.
+
+Resolve window references within the applicable local desktop/display session and
+check ownership against available `hello.target` identity. PID or title alone
+MUST NOT select among ambiguous windows. Client-relative bounds need a resolved
+window reference for desktop placement; desktop-relative bounds do not require
+window lookup. Missing or unknown references leave client-relative placement
+unresolved. Unknown coordinate spaces also leave placement unresolved; neither
+prevents use of `viewport.aspect` or disconnects the client. Unknown fields are
+ignored; malformed known fields remain errors. Retire mappings on window destruction, context replacement
+or connection loss. These IDs are not authentication.
+
+#### 8.11.2. Updates and lifecycle
+
+Send initial state after connection acceptance and push changes as they occur,
+including during resizing, layout changes and window movement that changes the
+reported bounds. Coalesce rapid updates without waiting for resizing to settle.
+`viewport.settled` retains its existing meaning. For client-relative bounds,
+window-manager updates can reposition the overlay without a new local report.
+
+The latest received bounds replace the previous value. Report `bounds: null`
+when the viewport or its bounds become unavailable. Connection loss clears
+stored bounds. There is no viewport timer or periodic refresh requirement;
+connection liveness uses the existing heartbeat mechanism.
+
+Clients MUST NOT send an older viewport capture after a newer one. Discard
+superseded pending notifications and omit superseded viewport facts from delayed
+query responses. WebSocket preserves the resulting send order; no viewport
+revision is transmitted.
+
+Stale gesture reports MUST NOT affect current navigation or placement.
+Unscoped reports may update placement, but MUST NOT update active navigation or
+establish readiness. Scoped reports affect navigation only after an initial
+query establishes the gesture's target and supplies the required target pose.
+
+Picks retain the existing query-snapshot contract. When checking a delayed pick,
+account for changes to the viewport as well as the camera, scene and gesture;
+a desktop-only move need not invalidate it. This extension adds no metadata to
+pick results. Queued captures cannot cross reconnects.
+
+Resize of the same viewport preserves the gesture. A replaced document/viewport
+follows existing cancellation rules. If placement cannot be resolved, the server
+MAY use screen placement without affecting navigation.
+
+Viewport dimensions and camera projection update independently through
+`viewport.bounds` and `camera.pose`. A brief mismatch during resize is acceptable;
+receivers need not wait for a matching update before applying either message.
 
 ## 9. Commands and button state
 
@@ -1178,7 +1413,7 @@ MUST return `unsupported` for an unknown name. A successful result SHOULD be
 `{ "accepted": true }`; completion of a long-running application command need
 not block the response.
 
-A client MAY use the same method to invoke a named server command. OpenAxis 1.0
+A client MAY use the same method to invoke a named server command. The protocol
 defines `navigation.pivot.lock` and `navigation.pivot.clear`. A lock command
 applies to the server's last authoritative camera pivot and returns
 `unavailable` if no pivot has been selected yet. Further command names MAY be
@@ -1259,15 +1494,14 @@ are diagnostic and MUST NOT be parsed to determine behavior.
 
 ## 12. Security and privacy considerations
 
-OpenAxis 1.0 has no peer authentication or authorization. Binding a service to
+The protocol has no peer authentication or authorization. Binding a service to
 loopback limits remote reachability but does not distinguish trusted software
 from another local process running as the same user. Clients provide their own
 context tags and requested scene facts to the server; OpenAxis does not expose
 one client's application context to another client. The server may send mapped
 input, Navigation output, and supported command requests to an eligible client.
 
-For OpenAxis 1.0 Release Candidate 1, this open local endpoint is an explicit
-design decision. The protocol does not require client pairing or an origin
+The protocol does not require client pairing or an origin
 allowlist. Browser permission controls may gate local access where supported,
 but such controls are outside OpenAxis and do not authenticate a client to the
 server.
@@ -1298,7 +1532,7 @@ server.
   should be handled accordingly.
 
 Remote deployment requires an authentication and authorization layer outside
-OpenAxis 1.0 and is not conformant to its assumed deployment model merely by
+the protocol and is not conformant to its assumed deployment model merely by
 adding TLS.
 
 ## 13. Conformance summary
@@ -1340,9 +1574,11 @@ may rely upon; the detailed normative sections remain authoritative.
 | `motion_cancel` | Client → Server | Reject a gesture after local context changes |
 | `navigation.query` | Server → Client | Batched client-observable facts |
 | `viewport.settled` | Client → Server | Report that changes to the active viewport have settled |
+| `viewport.bounds` | Client → Server | Viewport position and size; also an optional query fact |
 | `navigation.state` | Server → Client | Effective immutable behavior for the gesture |
 | `camera.pose`, `object.pose` | Either | Absolute Navigation pose streams and client rebases |
 | `camera.delta`, `object.delta` | Client → Server | Incremental application-side changes |
+| `navigation.marker_styles` | Server → Client | Connection-wide logical-pixel marker styles |
 | `camera.pivot`, `object.pivot` | Server → Client | Authoritative selected pivots |
 | `command.execute` | Either | Named application or server action |
 | `buttons` | Server → Client | Legacy virtual-button state |

@@ -43,7 +43,9 @@ ground bounds, transformed geometry, all drag/Shift combinations, click acceptan
 and cancellation, double-click editing, reset/undo, fractional wheel values,
 contextual help, status, diagnostic geometry, stable operation identity,
 readback, deferred dispatch and context invalidation. These checks are headless.
-Use `-- --screenshot` for a brief native rendering smoke test; it saves
+Use `-- --screenshot` to check native viewport serialization, resize and
+minimize/restore notifications, and render the default green pivot and outlined
+cyan anchor crosshair at distinct world points. It saves
 `csharp-raylib-preview.png` in the current directory and closes automatically.
 
 The legacy loopback test covers query/pick diagnostics, camera and object writes,

@@ -79,7 +79,7 @@ def test_client_contract():
             c._dispatch_message(unpack_msg(message))
         assert ordinary.events == navigation.events == [('start', 7), ('end', 7)]
         for message in fixture('client')['malformed_requests']:
-            c._handle_message(msgpack.packb(message))
+            await c._handle_message(msgpack.packb(message))
         await asyncio.sleep(0)
         assert [(m['id'], m['error']['code']) for m in old.messages] == [(m['id'], 'bad_request') for m in fixture('client')['malformed_requests']]
         c._dispatch_message(Request(id=90, method='navigation.query'))

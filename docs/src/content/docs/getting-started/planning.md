@@ -1,86 +1,141 @@
 ---
 title: Planning a new integration
-description: Choose navigation features, identify native API support, and plan how to test them.
+description: Start here to assess, build and validate a complete OpenAxis integration for your application.
 ---
 
-Use this page to choose what your application will support and how you will
-verify it. The [integration walkthrough](/getting-started/walkthrough/) explains
-the SDK wiring for Navigation.
+Start here when adding OpenAxis support to an application. Follow this workflow
+from native API assessment through implementation and validation, keeping one
+coverage assessment throughout the task. A complete integration delivers its
+chosen application workflows, including feedback, controls and cleanup. A working
+connection and moving camera are intermediate milestones.
+
+This page focuses on **Navigation** for camera and object control. If your
+application consumes input rates for other purposes, use the
+[Axis Streaming quickstart](/getting-started/axis-streaming/), and assess its
+connection, controls and lifecycle requirements accordingly.
+
+## Using an AI coding agent
+
+Give your agent the application name, repository location, target versions and
+platforms, together with this instruction:
+
+> Add OpenAxis support to this application. Follow the planning and implementation
+> workflow at https://openaxis.rotatrix.com/getting-started/planning/.
+
+**For agents:** Follow the workflow below and its linked guidance. Produce the
+coverage assessment before implementation, investigate uncertain native APIs,
+and keep the assessment current through validation. Explain proposed omissions
+and consequential choices to the user; do not silently reduce scope when a
+capability is unfamiliar or difficult. Report implemented behavior and evidence
+separately. The same integration expectations apply to human and agent authors.
 
 ## What should work in your application?
 
-Choose modes around the work users do in each editor:
+First identify the editors and tasks users should be able to control. Choose
+navigation modes around those tasks:
 
-- **3D orbit** is the main interaction for inspecting most 3D models. Support orbit,
-  pan and zoom where users inspect models.
-- **[2D pan and zoom](/guide/2d-navigation/)** fits drawing, diagram and canvas
-  editors with a fixed orientation.
-- **[Free camera](/guide/free-camera/)** fits moving through a scene rather than
-  inspecting a model from outside.
-- **[Object manipulation](/guide/object-manipulation/)** fits editing object
-  positions and orientations when the application supports accept, cancel and undo.
+- **3D orbit:** orbit, pan and zoom for inspecting models.
+- **[2D pan and zoom](/guide/2d-navigation/):** drawing, diagram and canvas editors
+  with a fixed orientation.
+- **[Free camera](/guide/free-camera/):** moving through a scene.
+- **[Object manipulation](/guide/object-manipulation/):** editing object positions
+  and orientations with native accept, cancel and undo behavior.
 
-Use existing integrations as implementation references, and assess your own
-application with the [integration checklist](/guide/validation/). Include native
-input, resizing, document changes and cleanup in the scope.
+For a usable first Navigation integration, include the following in the initial
+assessment and delivery scope wherever applicable:
 
-Consider scene information and visual feedback alongside movement.
-[Picking and selection information](/guide/picking-pivots/) help Rotatrix choose
-useful pivots; [visible pivots](/recommendations/pivot-appearance/) help users understand the movement.
-[Diagnostics](/guide/diagnostics/) let you inspect scene facts and camera updates
-during development and troubleshooting.
+| Area | Expected user-visible result | Guidance |
+| --- | --- | --- |
+| Navigation and scene facts | Correct movement in supported views and projections, using consistent camera, world, model and selection information | [Coordinates](/concepts/coordinates/), [integration walkthrough](/getting-started/walkthrough/) |
+| Picking and selection | Cursor, viewport-center and selection-restricted picks give the server useful pivot candidates; misses and unavailable facts are handled correctly | [Picking and pivots](/guide/picking-pivots/) |
+| Visible pivots | The server-selected pivot appears in the correct viewport, independently of diagnostics visibility | [Pivot appearance](/guide/navigation-markers/) |
+| Diagnostics and logs | A native visibility toggle exposes viewport evidence for queries, picks and camera updates; detailed session logs remain available | [Diagnostics](/guide/diagnostics/), [rendering contract](/reference/diagnostic-rendering/) |
+| Connection and controls | Automatic startup and background reconnection, status and appropriate native controls; navigation works with optional panels closed | [Settings and controls](/guide/settings-and-controls/), [connection lifecycle](/reference/connection-lifecycle/) |
+| Native input and lifetime | Normal application tools coexist with navigation; document changes, disconnect and unload leave no stale updates or graphics | [Concurrent input](/guide/concurrent-input/), [adapter contracts](/reference/navigation-hosts/) |
 
-Keep the control surface small. Every Navigation integration needs a diagnostics
-visibility toggle; draw diagnostics directly in the viewport and use SDK session logs for
-detailed troubleshooting. Plugins also provide connect/disconnect with connection
-status. Add mode controls only for the modes you support,
-following the application's conventions and the
-[settings recommendations](/recommendations/settings-and-controls/).
+This is a recommended application-integration baseline, not an additional wire
+protocol conformance requirement. Scope depends on the application's purpose and
+proven native capabilities. For example, a model viewer may deliberately omit
+object manipulation. Explain exclusions and their effects on users before
+implementation; an unknown API remains an investigation item rather than evidence
+that a feature cannot be supported.
 
 ## What can its APIs support?
 
-Locate the application's extension or startup hooks and decide whether the
-integration belongs in a plugin or the application itself. Identify the language,
-application versions and platforms you will support, then choose a compatible
-[SDK version](/guide/sdk-installation/).
+Inspect the target application's source or official API documentation alongside
+the SDK guidance. Record the application baseline and SDK revision. Use existing
+integrations as references, then verify that their approach fits this application.
 
-Inspect the application's source or API documentation for each intended workflow:
+Before choosing a runtime and [SDK language](/reference/language-support/), locate
+the extension or startup hooks, camera and scene APIs, cursor events, drawing
+hooks, permitted threads and document/viewport lifetime events. Check how the
+integration will run when a settings panel is closed or the application loses
+focus, and how it will be packaged for each target platform. Choose a compatible
+[SDK installation](/guide/sdk-installation/) after establishing those constraints.
 
-- **Camera and viewport:** pose reads and writes, the viewport receiving input,
-  drawable dimensions, and [coordinate conventions](/concepts/coordinates/).
-- **Scene:** model and selection bounds, and geometry picks at requested positions.
-- **Drawing:** transient pivots and diagnostic text and graphics, including overlay limitations.
-- **Scheduling and lifetime:** permitted threads and events for native camera
-  changes, focus, viewport closure and document replacement.
+Resolve consequential uncertainties with small native experiments before building
+the integration around them. Examples include background execution in an embedded
+browser, drawing overlays without taking over the active tool, and obtaining
+visible surface picks inside an edited object. Explain the alternatives and
+user-visible consequences when a constraint requires a fallback.
 
-Check the relevant recipes and [adapter contracts](/reference/navigation-hosts/)
-against your SDK version. Resolve uncertain APIs with small native experiments.
-When an API cannot support an intended feature, choose a fallback or narrow the
-scope and describe the effect on users. Keep unresolved questions visible until
-you have enough information to make that choice.
+Record the result in a coverage table. Include every area above, each intended
+editor and mode, and uncertain or potentially inapplicable capabilities.
 
-A brief assessment might look like this for a hypothetical model viewer:
+| Capability | SDK requirement or recommendation | Native API evidence | Support decision | Limitation or open question | Validation method |
+| --- | --- | --- | --- | --- | --- |
+| Cursor surface pick | Picking recipe | Native symbol and documentation link | Included / inapplicable / deferred / unresolved | State the reason or experiment needed | Compare an off-center hit and a miss with visible geometry |
 
-| Feature | Native support | Decision and check |
-| --- | --- | --- |
-| Orbit, pan and zoom | Camera read/write API | Support the model viewport; verify movement direction and scale |
-| Pivot and diagnostics | 3D markers supported; no viewport text rendering | Draw markers in the viewport and text in a companion panel; verify they describe the same camera and scene |
-| Free camera | Camera API permits it, but the viewer is intended for model inspection | Omit it from this integration |
-| Picking and selection | Surface picking available; selection bounds uncertain | Support surface picks; investigate selection bounds and check that picks match visible geometry |
+Use specific SDK sections and native symbols as evidence. Distinguish protocol
+and SDK requirements from presentation recommendations and project-specific
+policy. Discuss consequential choices, exclusions and unresolved scope with the
+application's maintainer or requesting user. Preserve those decisions as work
+progresses; revisit material scope changes explicitly.
 
-Distinguish deliberate exclusions, native limitations and deferred work. When
-contributing to an existing project, discuss these choices and the proposed
-controls with its maintainer.
+## Build the integration in stages
+
+Use the [quickstart](/getting-started/quickstart/) to try the reference demo and
+its controls, then follow the [integration walkthrough](/getting-started/walkthrough/)
+to understand the SDK components. Read the recipes and contracts linked from your
+coverage assessment as you implement their corresponding capabilities.
+
+1. **Establish runtime ownership.** Connect at application startup, dispatch native
+   work on the permitted thread, bind work to its document and viewport, and
+   handle reconnection and shutdown. Verify that closing optional UI leaves
+   navigation available; an explicit Disconnect command stops retries.
+2. **Implement and inspect scene facts.** Capture consistent camera, projection,
+   bounds and picking information. Wire SDK diagnostics and native rendering early
+   so reported facts can be compared with the actual scene, including misses and
+   unavailable cases.
+3. **Complete navigation and presentation.** Apply poses through the SDK session,
+   reconcile native input, render server-supplied pivots, and add the controls
+   appropriate to the chosen modes. Keep normal pivot visibility independent of
+   the diagnostics toggle.
+4. **Package and exercise the application workflows.** Test installation, startup,
+   normal use, document changes and cleanup in the supported application versions
+   and platforms. Review completion against the original coverage table.
+
+Keep navigation policy in Rotatrix and use the SDK's connection, session and
+diagnostic facilities. Native adapters supply application facts and apply results;
+refer to the linked contracts for exact APIs and lifecycle rules.
 
 ## How will you check that it works?
 
-Choose representative documents and editors, and define an observable result for each
-check: a pick matches visible geometry, closing a viewport stops updates, or toggling
-diagnostics leaves navigation unchanged. Use local builds and focused automated
-checks for quick feedback, then test in the application as you add features.
-Use the checklist to cover native input, switching editors and cleanup as well as movement.
+Give each included capability an observable completion condition. Use the
+[integration checklist](/guide/validation/) and the verification steps in its
+relevant recipe to select representative documents and cases. In particular,
+exercise off-center picks, empty space, selection, both supported projections,
+viewport resizing, native input during a gesture, document replacement and
+shutdown. Verify pivot and diagnostic graphics, and confirm that hiding
+diagnostics leaves navigation unchanged.
 
-Use CI to verify supported platforms and packages, and test the packaged
-application. Physical-device testing checks movement and controls that a successful
-build cannot establish. Keep brief notes distinguishing implemented features,
-passed checks and outstanding application or device testing.
+Run focused automated checks during development and native application checks as
+features become available. Validate packages on their actual supported platforms;
+physical-device testing establishes movement and controls that a successful build
+or connection test cannot establish.
+
+Finish by updating the same coverage assessment with separate evidence for
+**implemented**, **automatically tested**, **verified in the application**, and
+**verified with a physical device**. Record versions, remaining gaps and deliberate
+exclusions. Describe an incomplete milestone as such rather than treating an
+unexercised feature or plausible camera movement as proof of completion.

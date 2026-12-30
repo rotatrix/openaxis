@@ -10,8 +10,9 @@ export function cameraPose(context) {
 }
 
 /** One serial write lane shared by native controls and the asynchronous SDK host. */
-export function createSketchfabNavigation({ current, available, aspect, cursor = () => null, translationScale = context => context.translationScale, unavailable, onApplied, onError, onPivot, onPick }) {
+export function createSketchfabNavigation({ current, available, aspect, cursor = () => null, translationScale = context => context.translationScale, unavailable, onApplied, onError, onMarkers, onPick }) {
   let tail = Promise.resolve();
+  let markerContext;
   const isCurrent = context => current() === context;
   function write(context, next, fov = context.fov, device = false) {
     const valid = () => isCurrent(context) && (!device || available());
@@ -58,6 +59,8 @@ export function createSketchfabNavigation({ current, available, aspect, cursor =
         'document.id': context.documentId,
         'world.orientation': { forward: [0,1,0], up: [0,0,1], handedness: 'right' },
         'camera.pose': pose, 'camera.view_target': pivot, 'viewport.aspect': capturedAspect,
+        // Browser content coordinates cannot locate the native client area.
+        'viewport.bounds': unavailable,
         'viewport.cursor': capturedCursor ? { ...capturedCursor } : unavailable,
       };
       return {
@@ -85,7 +88,11 @@ export function createSketchfabNavigation({ current, available, aspect, cursor =
       else next.pivot.add(next.eye.clone().sub(context.camera.eye));
       return write(context, next, pose.fov, true);
     },
-    showPivot(context, point) { if (isCurrent(context)) onPivot?.(point); },
+    showNavigationMarkers(context, target, markers) {
+      if (target !== 'camera' || (markers.length ? !adapter.isCurrent(context) : markerContext !== context)) return;
+      markerContext = markers.length ? context : undefined;
+      onMarkers?.(markers);
+    },
   };
   return { adapter, write, idle: () => tail };
 }

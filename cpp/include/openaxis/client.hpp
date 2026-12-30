@@ -21,6 +21,10 @@ struct OpenAxisClientOptions {
 // connect() starts one nonblocking attempt; use OpenAxisConnectionManager for retries.
 // Send helpers publish only on the current connection and report send success.
 // disconnect() joins networking; no user callbacks run on the network thread.
+// Asynchronous notifications/RPC completions and disconnect cleanup isolate and
+// log host callback exceptions so other callbacks and cleanup still complete.
+// Explicit API validation and synchronous request/cancel callback errors propagate.
+// Error logging never reuses on_error (which may itself be the failing callback).
 class OpenAxisClient {
   public:
     explicit OpenAxisClient(OpenAxisClientOptions options, std::shared_ptr<OpenAxisListener> listener = {});
@@ -40,6 +44,7 @@ class OpenAxisClient {
     // client reconnects or is destroyed before deferred work completes.
     std::function<bool(const Value &)> capture_navigation_sender();
     bool send_tags(std::vector<std::string> tags);
+    NavigationMarkerStyles marker_styles() const;
     bool send_capabilities(std::vector<std::string> capabilities);
     bool send_focus(bool focused);
     bool subscribe(std::vector<std::string> axes);

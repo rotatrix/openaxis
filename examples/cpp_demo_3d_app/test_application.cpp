@@ -19,9 +19,13 @@ int main() try {
         auto hit = app.pick(app.width / 2., app.height / 2., true, false);
         check(bool(hit) != probe["hit"].is_null(),
               "probe hit mismatch: " + std::to_string(app.selected));
-        if (hit)
+        if (hit) {
             check((hit->point - openaxis::vector_from(probe["hit"])).length() < 1e-5,
                   "probe location mismatch");
+            auto picked = MyQueryCapture(app).resolve("pick.viewport_center.selection");
+            check(picked["bounds_path"].size() == 1 && picked["bounds_path"][0]["bounds"] == picked["bounds"],
+                  "pick ancestry");
+        }
     }
     app.reset();
     for (bool ortho : {false, true}) {
@@ -63,12 +67,28 @@ int main() try {
     check(app.clipping()[0] < -49000, "diagnostic evidence missing from ortho clipping");
     app.diagnostic_points.clear();
     app.reset();
+    MyNavigationAdapter feedback_adapter(app);
+    auto feedback_context = feedback_adapter.capture_context();
+    MarkerStyles styles;
+    std::vector<NavigationMarker> markers{{MarkerRole::Pivot, {1,2,3}, styles.pivot},
+                                          {MarkerRole::Anchor, {4,5,6}, styles.anchor}};
+    feedback_adapter.show_navigation_markers(feedback_context, NavigationTarget::Camera, markers);
+    check(app.camera_markers.markers.at(1).point.x == 4, "camera feedback pair");
+    markers.resize(1);
+    feedback_adapter.show_navigation_markers(feedback_context, NavigationTarget::Camera, markers);
+    check(app.camera_markers.markers.size() == 1, "anchor removal");
+    feedback_adapter.show_navigation_markers(feedback_context, NavigationTarget::Camera, {});
+    check(app.camera_markers.markers.empty(), "feedback cleanup");
+    app.viewport_bounds = openaxis::viewport::client_relative({0, 0, 900, 600});
+    MyQueryCapture viewport_capture(app);
+    app.viewport_bounds = openaxis::viewport::clear();
+    check(viewport_capture.resolve("viewport.bounds")["bounds"]["rect"]["width"] == 900, "viewport snapshot");
     auto before = app.bounds().value();
-    app.pivot = openaxis::Vec3{1000, 1000, 1000};
-    app.object_pivot = openaxis::Vec3{-1000, 0, 0};
+    app.camera_markers.markers = {{MarkerRole::Pivot, {1000,1000,1000}, styles.pivot}};
+    app.object_markers.markers = {{MarkerRole::Pivot, {-1000,0,0}, styles.pivot}};
     check(app.bounds().value() == before, "pivot included in model bounds");
     app.reset();
-    check(!app.pivot && !app.object_pivot, "reset leaves stale pivots");
+    check(app.camera_markers.markers.empty() && app.object_markers.markers.empty(), "reset leaves stale pivots");
     app.selected = 0;
     auto original = app.meshes[0].pose;
     app.begin_edit();

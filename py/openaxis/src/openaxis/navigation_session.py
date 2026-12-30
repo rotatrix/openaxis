@@ -1,7 +1,8 @@
 """Adapter-thread navigation coordination for camera and optional object streams.
 
 The adapter supplies capture_context(), is_current(context), begin_query(context),
-apply_camera(context, pose, navigation_state, pivot), and optional show_pivot().
+apply_camera(context, pose, navigation_state, pivot), and optional
+show_navigation_markers(context, target, markers) or the point-only show_pivot().
 An optional object_adapter supplies the same capture/validation/query methods and
 apply_object(context, pose, navigation_state, pivot). Its context must bind the
 original object or native operation, not follow changing selection. Object facts
@@ -26,5 +27,6 @@ relative to queries rather than retaining the superseded pose's queue position.
 """
 from ._navigation_session import NavigationSession, WriteResult
 from ._session import Difference, compare, compare_object
+from .markers import MarkerBitmap, MarkerStyle, NavigationMarker, NavigationTarget
 
-__all__ = ["NavigationSession", "WriteResult", "Difference", "compare", "compare_object"]
+__all__ = ["NavigationSession", "WriteResult", "MarkerBitmap", "MarkerStyle", "NavigationMarker", "NavigationTarget", "Difference", "compare", "compare_object"]

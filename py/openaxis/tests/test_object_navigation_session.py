@@ -3,7 +3,7 @@ import unittest
 import test_navigation_session as helpers
 from test_navigation_session import Adapter
 from openaxis.navigation_session import WriteResult
-from openaxis.types import ObjectPose, ObjectPivot, MotionEnd, MotionStart
+from openaxis.types import CameraPivot, ObjectPose, ObjectPivot, MotionEnd, MotionStart
 
 
 def obj(x, seq=None, ack=None):
@@ -51,8 +51,76 @@ class ObjectTests(unittest.IsolatedAsyncioTestCase):
         self.query(values=["camera.pose", "object.pose"] if camera else ["object.pose"])
         await self.flush()
 
+    async def test_point_only_renderers_ignore_anchor_changes_on_each_target(self):
+        await self.objects_ready()
+        point = (1, 2, 3)
+        for anchor in ((4, 5, 6), (7, 8, 9), None):
+            for message in (CameraPivot, ObjectPivot):
+                self.client._dispatch_message(message(gesture_id=7, point=point, anchor=anchor))
+            await self.flush()
+        self.client._dispatch_message(MotionEnd(gesture_id=7))
+        await self.flush()
+        self.assertEqual(self.adapter.pivots, [point, None])
+        self.assertEqual(self.objects.pivots, [point, None])
+        self.session.close()
+
+    async def test_stationary_styles_and_target_lifetimes(self):
+        from openaxis.markers import DEFAULT_STYLES
+        from openaxis.types import NavigationMarkerStyles, ConnectionState
+        from dataclasses import asdict
+
+        await self.objects_ready()
+        events = []
+        def draw(context, target, markers):
+            events.append((context, target, markers))
+        self.adapter.show_navigation_markers = self.objects.show_navigation_markers = draw
+        await self.client.send_capabilities(["navigation"])
+        self.client._dispatch_message(CameraPivot(7, (1,2,3)))
+        self.client._dispatch_message(ObjectPivot(7, (2,3,4), (3,4,5)))
+        await self.flush()
+        self.assertEqual([row[1] for row in events], ["camera", "object"])
+        self.client._dispatch_message(ObjectPivot(7, (2,3,4)))
+        await self.flush()
+        self.assertEqual([m.role for m in events[-1][2]], ["pivot"])
+        self.assertEqual(len(events), 3)
+
+        custom = NavigationMarkerStyles({"pivot": dict(asdict(DEFAULT_STYLES["pivot"]), outer_radius_px=10)})
+        self.client._dispatch_message(custom)
+        await self.flush()
+        self.assertEqual([(target, markers[0].style.outer_radius_px) for _,target,markers in events[-2:]],
+                         [("camera", 10), ("object", 10)])
+        await self.client.send_capabilities([])
+        await self.flush()
+        self.assertEqual([row[2][0].style for row in events[-2:]], [DEFAULT_STYLES["pivot"]] * 2)
+        self.client._dispatch_message(custom)
+        await self.flush()
+        self.assertEqual(len(events), 7)
+        await self.client.send_capabilities(["navigation"])
+
+        old = self.adapter.context
+        self.client._dispatch_message(custom)
+        self.adapter.context = object()
+        await self.flush()
+        self.assertEqual(events[-2:], [(old, "camera", ()), (self.objects.context, "object", ())])
+        self.client._dispatch_message(MotionStart(gesture_id=8))
+        self.query(2, gesture=8)
+        await self.flush()
+        self.client._dispatch_message(CameraPivot(8, (0,0,0)))
+        self.client._set_state(ConnectionState.DISCONNECTED)
+        self.client._set_state(ConnectionState.CONNECTED)
+        self.client._dispatch_message(MotionStart(gesture_id=8))
+        self.query(3, gesture=8)
+        self.client._dispatch_message(CameraPivot(8, (1,1,1)))
+        await self.flush()
+        self.assertEqual(events[-1][2][0].style, DEFAULT_STYLES["pivot"])
+        self.assertEqual(events[-1][2][0].point, (1,1,1))
+        self.assertFalse(any(markers and markers[0].point == (0,0,0) for _,_,markers in events))
+        self.session.close()
+        await self.flush()
+
     async def test_object_only_without_camera_view(self):
-        await self.objects_ready(camera=False)
+        with self.assertNoLogs('openaxis._navigation_session', level='ERROR'):
+            await self.objects_ready(camera=False)
         self.client._dispatch_message(obj(11, 1))
         await self.flush()
         self.assertEqual(self.objects.writes, [11])

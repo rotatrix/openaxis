@@ -26,8 +26,17 @@ python examples/python_demo_3d_app/test_app.py --gui
 
 The first checks geometry, picking, adapter readback, context invalidation,
 metadata replay and shutdown against a loopback server. The GUI mode opens a
-window and checks input bindings, camera/object exchanges and pivot cleanup.
+window and checks input bindings, camera/object exchanges, the outlined cyan anchor
+crosshair (including coincident-point suppression), and marker cleanup.
 Physical device behavior still needs the manual checks linked above.
+The loopback fixtures stub server verification; the SDK tests cover verification.
+
+Both adapters implement `show_navigation_markers(context, target, markers)`.
+Panda3D draws screen-facing textured cards using the resolved RGBA artwork
+and the bound viewport scale. Moving a marker reuses the texture. A style or
+display-scale change rebuilds it, including while the scene is stationary.
+The default presentation fades the covered fragments to 20% opacity.
+See [marker appearance](https://openaxis.rotatrix.com/guide/navigation-markers/).
 
 ## Native integration details
 

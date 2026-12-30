@@ -48,7 +48,7 @@ await session.close()
 
 Construct it on the asyncio loop used by the client and application. No scheduler is
 needed. Implement `capture_context`, `is_current`, `begin_query`,
-`read_camera`, `apply_camera`, and optional `show_pivot` as async methods.
+`read_camera`, `apply_camera`, and optional `show_navigation_markers` as async methods.
 The capture's `resolve` and `initial_camera_observation` are also async.
 See [adapter contracts](/reference/navigation-hosts/).
 
@@ -78,7 +78,9 @@ await session.close();
 
 Use `AsyncNavigationAdapter<C>` and `AsyncNavigationCapture`. Their methods use
 the synchronous TypeScript names (`captureContext`, `isCurrent`, `beginQuery`,
-`applyPose`, `showPivot`, `resolve`, `initialObservation`), but may return Promises.
+`applyPose`, `showNavigationMarkers`, `resolve`, `initialObservation`), but may return Promises.
+Replace the named target's markers in the captured viewport. A delayed clear
+belongs to that context, even if another model has since opened.
 Observation callbacks may also return Promises. Resolve `applyPose` with
 `{ success, realizedPose }` after the actual write completes. The adapters and
 read functions in this example are supplied by the application.

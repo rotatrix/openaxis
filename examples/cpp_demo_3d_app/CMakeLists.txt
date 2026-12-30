@@ -14,6 +14,9 @@ add_executable(openaxis_demo main.cpp application.cpp diagnostic_view.cpp
   ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl2.cpp)
 target_include_directories(openaxis_demo PRIVATE ${imgui_SOURCE_DIR})
 target_link_libraries(openaxis_demo PRIVATE OpenAxis::openaxis glfw OpenGL::GL)
+if(GLFW_BUILD_X11)
+  target_compile_definitions(openaxis_demo PRIVATE OPENAXIS_GLFW_X11)
+endif()
 if(UNIX AND NOT APPLE)
   # Keep the ordinary build executable usable outside a Linux build container.
   # Host display drivers and the C/C++ runtimes must still come from the host.

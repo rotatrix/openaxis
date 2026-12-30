@@ -15,6 +15,20 @@ namespace OpenAxis.ConformanceTests
         {
             var checks = 0;
             void Check(bool value) { checks++; if (!value) throw new Exception("Navigation diagnostics regression"); }
+            var callbackLogs = new List<string>();
+            var callbackLogDirectory = Path.Combine(Path.GetTempPath(), "openaxis-callback-test-" + Guid.NewGuid());
+            using (var callbackLog = DiagnosticLog.Configure("callback-test", callbackLogDirectory))
+            {
+                callbackLog.Message += (_, message) => callbackLogs.Add(message);
+                var callbacks = new NavigationDiagnostics(true);
+                bool secondCalled = false;
+                callbacks.Changed += () => throw new InvalidOperationException("redraw bug");
+                callbacks.Changed += () => secondCalled = true;
+                callbacks.Clear();
+                Check(secondCalled);
+                Check(callbackLogs.Any(message => message.Contains("redraw bug")));
+            }
+            Directory.Delete(callbackLogDirectory, true);
             var names = new[] { "pick.cursor.selection", "pick.cursor", "pick.viewport_center", "pick.viewport_center.selection" };
             var markerQuery = new NavigationQuery(new Request { Id = 7, Method = "navigation.query", Params = new Dictionary<string, object>
                 { ["values"] = names.Take(2).ToArray(), ["first"] = names } }, _ => {}, (_, __) => {});
@@ -149,6 +163,24 @@ namespace OpenAxis.ConformanceTests
                 var marker = fixture.GetProperty("markers")[0];
                 Check(frame.Markers.Count == 1 && frame.Markers[0].Name == marker.GetProperty("label").GetString());
                 Check(frame.Markers[0].X == 20 && frame.Markers[0].Y == 30 && frame.Markers[0].Tone == "cursor");
+                var hierarchy = fixture.GetProperty("hierarchy");
+                presentation.QueryStarted("view",request);
+                foreach (var f in hierarchy.GetProperty("facts").EnumerateObject())
+                    presentation.Fact(f.Name,Decode(f.Value),0);
+                var hierarchyFrame = presentation.Presentation();
+                Check(hierarchyFrame.Boxes.Select(b=>b.Label).SequenceEqual(hierarchy.GetProperty("boxes").EnumerateArray().Select(b=>b.GetProperty("label").GetString())));
+                Check(hierarchyFrame.Segments.Count == hierarchy.GetProperty("segment_count").GetInt32());
+                // The index is the original wire position, including malformed entries.
+                presentation.QueryStarted("view",request);
+                var extent = new Dictionary<string,object> { ["min"] = new[]{1,2,3}, ["max"] = new[]{2,3,4} };
+                foreach (var name in new[]{"pick.cursor","pick.viewport_center"})
+                    presentation.Fact(name, new Dictionary<string,object> { ["point"] = new[]{1,2,3}, ["bounds_path"] = new object[]{
+                        null!, new Dictionary<string,object> { ["bounds"]=extent } } },0);
+                var repeated = presentation.Presentation().Boxes.Single();
+                Check(repeated.Label == "1");
+                presentation.Fact("pick.viewport_center",new Dictionary<string,object> {
+                    ["point"]=new[]{1,2,3}, ["bounds_path"]=new[]{new Dictionary<string,object> { ["bounds"]=extent }} },0);
+                Check(presentation.Presentation().Boxes.Single().Label == "pick.cursor[1] · pick.viewport_center[0]");
                 foreach(var color in fixture.GetProperty("colors").EnumerateObject())
                     Check(DiagnosticPalette.Color(color.Name).SequenceEqual(color.Value.EnumerateArray().Select(v=>v.GetInt32())));
             }

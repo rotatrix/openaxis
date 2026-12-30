@@ -63,7 +63,9 @@ class DiagnosticLog:
             raise ValueError("client must be a lowercase filename-safe identifier")
         if max_bytes <= 0 or keep < 0:
             raise ValueError("max_bytes must be positive and keep nonnegative")
-        self.session_header = f"OpenAxis SDK {__version__} (Python); client={client}; client_version={client_version or 'unknown'}"
+        self.session_header = f"OpenAxis SDK {__version__} (Python); client={client}"
+        if client_version:
+            self.session_header += f"; client_version={client_version}"
         self._header = format_record("info", self.session_header).encode("utf-8")
         self.path = None
         self.error = None

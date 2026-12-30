@@ -31,7 +31,7 @@ export class DiagnosticLog {
       else if (level === "warning") console.warn(line);
       else console.info(line);
     }];
-    this.write("info", `OpenAxis SDK ${SDK_VERSION} (TypeScript); client=${client}; client_version=${options.clientVersion || "unknown"}`);
+    this.write("info", `OpenAxis SDK ${SDK_VERSION} (TypeScript); client=${client}${options.clientVersion ? `; client_version=${options.clientVersion}` : ""}`);
   }
   debug: boolean;
   closed = false;
@@ -41,7 +41,10 @@ export class DiagnosticLog {
     const level = normalizeLogLevel(inputLevel);
     if (level === "debug" && !this.debug) return;
     for (const sink of [...this.sinks]) {
-      try { sink(level, message) } catch { /* Logging must not interrupt navigation. */ }
+      try { sink(level, message) }
+      catch (error) {
+        try { console.error("OpenAxis log sink failed", error) } catch { /* Last-resort sink unavailable. */ }
+      }
     }
   };
 }

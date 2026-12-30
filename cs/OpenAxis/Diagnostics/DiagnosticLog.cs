@@ -68,7 +68,8 @@ namespace OpenAxis.Diagnostics
             if (!Regex.IsMatch(client, @"\A[a-z0-9][a-z0-9_-]*\z")) throw new ArgumentException("Invalid client identifier", nameof(client));
             if (maxBytes <= 0 || keep < 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
             this.maxBytes = maxBytes;
-            SessionHeader = $"OpenAxis SDK {SdkVersion.Value} (C#); client={client}; client_version={clientVersion ?? "unknown"}";
+            SessionHeader = $"OpenAxis SDK {SdkVersion.Value} (C#); client={client}"
+                + (string.IsNullOrEmpty(clientVersion) ? "" : $"; client_version={clientVersion}");
             header = Encoding.UTF8.GetBytes(FormatRecord("info", SessionHeader));
             try
             {
@@ -159,7 +160,12 @@ namespace OpenAxis.Diagnostics
             var observers = Message;
             if (observers != null)
                 foreach (Action<string, string> sink in observers.GetInvocationList())
-                    try { sink(level, message); } catch { }
+                    try { sink(level, message); }
+                    catch (Exception ex)
+                    {
+                        try { Console.Error.WriteLine($"OpenAxis log sink failed: {ex}"); }
+                        catch { } // Last-resort sink unavailable; preserve other observers.
+                    }
         }
 
         public void Dispose()

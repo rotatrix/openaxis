@@ -1,14 +1,27 @@
-#include "integration.hpp"
-#include "application.hpp"
-#include "diagnostic_view.hpp"
-#include "glfw_scheduler.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #endif
+#include "marker_smoke.hpp"
+#include "application.hpp"
+#include "diagnostic_view.hpp"
+#include "glfw_scheduler.hpp"
 #include <GLFW/glfw3.h>
+#ifdef _WIN32
+#define GLFW_EXPOSE_NATIVE_WIN32
+#elif defined(__APPLE__)
+#define GLFW_EXPOSE_NATIVE_COCOA
+#elif defined(OPENAXIS_GLFW_X11)
+#define GLFW_EXPOSE_NATIVE_X11
+#endif
+#if defined(_WIN32) || defined(__APPLE__) || defined(OPENAXIS_GLFW_X11)
+#include <GLFW/glfw3native.h>
+#endif
+#ifdef None
+#undef None
+#endif
 #include <backends/imgui_impl_glfw.h>
 #include <backends/imgui_impl_opengl2.h>
 #include <filesystem>
@@ -58,14 +71,15 @@ int main(int argc, char **argv) try {
     }
     std::string mode = argc > 1 ? argv[1] : "";
     bool diagnostic_smoke = mode == "--smoke-diagnostics" || mode == "--smoke-diagnostics-ortho";
-    bool smoke = mode == "--smoke" || diagnostic_smoke;
+    bool viewport_test = mode == "--smoke-viewport";
+    bool smoke = mode == "--smoke" || diagnostic_smoke || mode == "--smoke-markers" || viewport_test;
     auto path = argc > 1 && !smoke
                     ? std::filesystem::path(argv[1])
                     : std::filesystem::absolute(argv[0]).parent_path() / "scene.json";
     MyApplication app(path.string());
     if (!glfwInit())
         throw std::runtime_error("GLFW initialization failed");
-    if (smoke)
+    if (smoke && !viewport_test)
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     auto *window = glfwCreateWindow(1200, 800, "demo 3D app - C++", nullptr, nullptr);
     if (!window) {
@@ -183,16 +197,84 @@ int main(int argc, char **argv) try {
     });
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL2_Init();
-    {
+    auto update_viewport = [&] {
+        glfwGetWindowSize(window, &app.width, &app.height);
+        app.viewport_bounds = viewport::clear();
+        if (app.width <= 0 || app.height <= 0 || glfwGetWindowAttrib(window, GLFW_ICONIFIED) ||
+            !glfwGetWindowAttrib(window, GLFW_VISIBLE)) return;
+#ifdef _WIN32
+        app.viewport_bounds = viewport::from_hwnd(glfwGetWin32Window(window));
+#elif defined(__APPLE__)
+        app.viewport_bounds = viewport::from_nswindow(glfwGetCocoaWindow(window));
+#else
+        if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND)
+            app.viewport_bounds = viewport::client_relative({0, 0, double(app.width), double(app.height)});
+#if defined(OPENAXIS_GLFW_X11) && defined(OPENAXIS_HAS_X11)
+        if (glfwGetPlatform() == GLFW_PLATFORM_X11)
+            app.viewport_bounds = viewport::from_x11_window(glfwGetX11Display(), glfwGetX11Window(window));
+#endif
+#endif
+    };
+    update_viewport();
+    if (viewport_test) {
+        auto check_size = [&](int width, int height) {
+            const double deadline = glfwGetTime() + 3;
+            do {
+                glfwPollEvents();
+                update_viewport();
+                auto r = app.viewport_bounds.rect();
+                bool wayland = glfwGetPlatform() == GLFW_PLATFORM_WAYLAND;
+                if (r && r->width == width && r->height == height &&
+                    app.viewport_bounds.window().has_value() == !wayland) return;
+                glfwWaitEventsTimeout(.01);
+            } while (glfwGetTime() < deadline);
+            throw std::runtime_error("viewport did not match the native window");
+        };
+        check_size(1200, 800);
+        MyQueryCapture original(app);
+        glfwSetWindowSize(window, 900, 600);
+        check_size(900, 600);
+        if (original.resolve("viewport.bounds")["bounds"]["rect"]["width"] != 1200)
+            throw std::runtime_error("resize changed captured viewport");
+#ifdef __APPLE__
+        int left, top;
+        glfwGetWindowPos(window, &left, &top);
+        glfwSetWindowPos(window, left + 10, top + 10);
+        check_size(900, 600);
+        glfwGetWindowPos(window, &left, &top);
+        auto moved = app.viewport_bounds.rect().value();
+        if (moved.x != left || moved.y != top || app.viewport_bounds.coordinate_space() != "desktop-relative")
+            throw std::runtime_error("AppKit viewport did not follow the content origin");
+#endif
+        glfwHideWindow(window);
+        update_viewport();
+        if (app.viewport_bounds != viewport::clear()) throw std::runtime_error("hidden window kept bounds");
+        std::cout << "Native viewport capture, resize and hide passed\n";
+    } else if (smoke && app.viewport_bounds != viewport::clear()) {
+        throw std::runtime_error("hidden smoke window reported bounds");
+    }
+    if (!viewport_test) {
         MyOpenAxisIntegration integration(app, smoke, debug, url);
+        if (mode == "--smoke-markers") run_marker_smoke(app, integration, window);
         if (diagnostic_smoke) {
             if (mode == "--smoke-diagnostics-ortho")
                 app.toggle_projection();
             app.diagnostics = true;
-            app.cursor_x = 850;
-            app.cursor_y = 420;
+            // Use a visible mesh from this projection, so both smoke frames
+            // exercise the pick hierarchy and its merged labels.
+            for (std::size_t i = 0; i < app.meshes.size(); ++i) {
+                auto pixel = app.project(app.meshes[i].pose.t);
+                if (!pixel || (*pixel)[0] < 0 || (*pixel)[0] >= app.width ||
+                    (*pixel)[1] < 0 || (*pixel)[1] >= app.height) continue;
+                auto hit = app.pick((*pixel)[0], (*pixel)[1]);
+                if (!hit || hit->object != static_cast<int>(i)) continue;
+                app.selected = hit->object;
+                app.cursor_x = (*pixel)[0];
+                app.cursor_y = (*pixel)[1];
+                break;
+            }
+            if (app.selected < 0) throw std::runtime_error("No visible hierarchy for diagnostics smoke");
             integration.collector.set_enabled(true);
-            app.selected = 0;
             integration.session->receive({{"type", "motion_start"}, {"gesture_id", 1}});
             integration.session->receive(
                 {{"type", "request"},
@@ -206,7 +288,7 @@ int main(int argc, char **argv) try {
                    {"first",
                     {"pick.cursor.selection", "pick.cursor", "pick.viewport_center.selection"}}}}});
             integration.session->receive(
-                {{"type", "camera.pivot"}, {"gesture_id", 1}, {"point", {0, 0, 0}}});
+                {{"type", "camera.pivot"}, {"gesture_id", 1}, {"point", {0, 0, 0}}, {"anchor", {1, 0, 1}}});
             integration.session->receive(
                 {{"type", "object.pivot"}, {"gesture_id", 1}, {"point", {2, 0, 0}}});
             auto desired = pose_value(app.camera);
@@ -215,16 +297,15 @@ int main(int argc, char **argv) try {
             desired["gesture_id"] = 1;
             desired["seq"] = 1;
             integration.session->receive(desired);
+            integration.scheduler.drain();
         }
         int frames = 0;
         while (!glfwWindowShouldClose(window)) {
             glfwPollEvents();
-            int old_width = app.width, old_height = app.height;
-            glfwGetWindowSize(window, &app.width, &app.height);
-            if (app.width != old_width || app.height != old_height) {
-                ++app.generation;
-                integration.session->context_changed();
-            }
+            auto old_viewport = app.viewport_bounds;
+            update_viewport();
+            if (old_viewport != app.viewport_bounds)
+                integration.session->viewport_changed();
             glfwGetCursorPos(window, &app.cursor_x, &app.cursor_y);
             bool focused = glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0;
             if (!focused)
@@ -232,6 +313,10 @@ int main(int argc, char **argv) try {
             integration.update(focused);
             int fw, fh;
             glfwGetFramebufferSize(window, &fw, &fh);
+            float scale_y = 1;
+            glfwGetWindowContentScale(window, nullptr, &scale_y);
+            app.logical_to_framebuffer = scale_y;
+            app.framebuffer_height = fh;
             glViewport(0, 0, fw, fh);
             auto diagnostic_frame = integration.collector.presentation();
             app.diagnostic_points.clear();

@@ -18,7 +18,7 @@ namespace OpenAxis.Client
         }
     }
 
-    /// <summary>Async MessagePack-over-WebSocket client for OpenAxis 1.0.</summary>
+    /// <summary>Async MessagePack-over-WebSocket client for the OpenAxis protocol.</summary>
     public sealed class OpenAxisClient
     {
         private const int MaxMessageBytes = 1024 * 1024;
@@ -30,6 +30,36 @@ namespace OpenAxis.Client
         private readonly Target? _target;
         private readonly IOpenAxisListener _listener;
         private IOpenAxisListener? _navigationListener;
+        private readonly object _markerGate = new();
+        private bool _navigationAdvertised;
+        private NavigationMarkerStyles _markerStyles = new();
+        internal NavigationMarkerStyles MarkerStyles { get { lock (_markerGate) return _markerStyles; } }
+
+        private bool SetMarkerCapability(Msg msg, ClientWebSocket socket)
+        {
+            if (!(msg is Capabilities caps)) return false;
+            lock (_markerGate)
+            {
+                if (!ReferenceEquals(_ws,socket) || _state != ConnectionState.Connected) return false;
+                bool enabled = Array.IndexOf(caps.CapabilityValues,"navigation") >= 0;
+                if (enabled == _navigationAdvertised) return false;
+                _navigationAdvertised = enabled;
+                if (enabled) return false;
+                _markerStyles = new NavigationMarkerStyles();
+            }
+            return true;
+        }
+
+        private void NotifyMarkerStyles(NavigationMarkerStyles snapshot)
+        {
+            var owner = _navigationListener ?? _listener;
+            try
+            {
+                if (owner is OpenAxis.Navigation.NavigationSession session) session.RefreshClientStyles();
+                else if (owner is INavigationMarkerStylesListener listener) listener.OnNavigationMarkerStyles(snapshot);
+            }
+            catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error",$"Marker style callback failed: {ex}"); }
+        }
         private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
         private readonly object _pendingLock = new object();
         private readonly Dictionary<long, TaskCompletionSource<Response>> _pendingRequests = new Dictionary<long, TaskCompletionSource<Response>>();
@@ -104,15 +134,25 @@ namespace OpenAxis.Client
                     ? CancellationTokenSource.CreateLinkedTokenSource(ct, cancellationToken) : null;
                 var sendToken = linked?.Token ?? ct;
                 var bytes = MessagePackSerializer.Serialize(msg.Pack(), SerializerOptions);
-                await _sendLock.WaitAsync(sendToken).ConfigureAwait(false);
+                bool withdrawn;
                 try
                 {
-                    if (VerificationExpired || _state == ConnectionState.Connecting || ws == null || !ReferenceEquals(_ws, ws) || ws.State != WebSocketState.Open)
-                        throw new InvalidOperationException("Navigation connection was retired");
-                    await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Binary, true, sendToken).ConfigureAwait(false);
-                    Interlocked.Exchange(ref _lastSendTimestamp, Stopwatch.GetTimestamp());
+                    await _sendLock.WaitAsync(sendToken).ConfigureAwait(false);
+                    try
+                    {
+                        if (ws == null || !ReferenceEquals(_ws, ws) || _state != ConnectionState.Connected || ws.State != WebSocketState.Open || VerificationExpired)
+                            throw new ConnectionRetiredException("Navigation connection was retired");
+                        await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Binary, true, sendToken).ConfigureAwait(false);
+                        withdrawn = SetMarkerCapability(msg, ws);
+                        Interlocked.Exchange(ref _lastSendTimestamp, Stopwatch.GetTimestamp());
+                    }
+                    finally { _sendLock.Release(); }
+                    if (withdrawn) NotifyMarkerStyles(new NavigationMarkerStyles());
                 }
-                finally { _sendLock.Release(); }
+                catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && ct.IsCancellationRequested)
+                { throw new ConnectionRetiredException("Navigation connection was retired", ex); }
+                catch (WebSocketException ex)
+                { throw new ConnectionRetiredException("Navigation connection was retired", ex); }
             };
         }
 
@@ -126,10 +166,13 @@ namespace OpenAxis.Client
             {
                 using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token))
                 {
+                    var hello = new Hello { Proto = Protocol.Version, ClientName = _clientName, Target = _target,
+                        ClientVersion = _clientVersion, Sdk = new SdkInfo { Name = "openaxis-csharp", Version = OpenAxis.Diagnostics.SdkVersion.Value } };
+                    OpenAxis.Diagnostics.DiagnosticLog.Emit("info", "OpenAxis client metadata: " +
+                        MessagePackSerializer.ConvertToJson(MessagePackSerializer.Serialize(hello.Pack(), SerializerOptions)));
                     _ws = new ClientWebSocket();
                     await _ws.ConnectAsync(new Uri(_url), connectCts.Token).ConfigureAwait(false);
-                    await SendMsgAsync(new Hello { Proto = Protocol.Version, ClientName = _clientName, Target = _target,
-                        ClientVersion = _clientVersion, Sdk = new SdkInfo { Name = "openaxis-csharp", Version = OpenAxis.Diagnostics.SdkVersion.Value } }).ConfigureAwait(false);
+                    await SendMsgAsync(hello).ConfigureAwait(false);
                     var ack = await ReceiveOneAsync(connectCts.Token).ConfigureAwait(false) as HelloAck;
                     if (ack == null) throw new InvalidOperationException("Expected hello_ack");
                     if (ack.Proto != Protocol.Version)
@@ -258,14 +301,17 @@ namespace OpenAxis.Client
             if (ws == null || ws.State != WebSocketState.Open)
                 throw new InvalidOperationException("OpenAxis client is not connected");
             var bytes = MessagePackSerializer.Serialize(msg.Pack(), SerializerOptions);
+            bool withdrawn;
             await _sendLock.WaitAsync().ConfigureAwait(false);
             try
             {
                 await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Binary, true,
                     _cts?.Token ?? CancellationToken.None).ConfigureAwait(false);
+                withdrawn = SetMarkerCapability(msg, ws);
                 Interlocked.Exchange(ref _lastSendTimestamp, Stopwatch.GetTimestamp());
             }
             finally { _sendLock.Release(); }
+            if (withdrawn) NotifyMarkerStyles(new NavigationMarkerStyles());
         }
 
         private async Task<Msg> ReceiveOneAsync(CancellationToken? cancellationToken = null)
@@ -317,6 +363,7 @@ namespace OpenAxis.Client
                     Msg msg;
                     var send = CaptureConnectionSender(ct);
                     try { msg = await ReceiveOneAsync().ConfigureAwait(false); }
+                    catch (InvalidMarkerStylesException) { continue; }
                     catch (InvalidRequestException ex)
                     {
                         Observe(send(new Response { Id = ex.RequestId, Error = new RpcError { Code = "bad_request", Message = ex.Message } }));
@@ -327,6 +374,13 @@ namespace OpenAxis.Client
                         Observe(SendMsgAsync(new Error { Code = "bad_request", Message = ex.Message }));
                         continue;
                     }
+                    if (msg is NavigationMarkerStyles)
+                    {
+                        // An immediate reply can arrive while the capability write is completing.
+                        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+                        _sendLock.Release();
+                    }
+                    if (ct.IsCancellationRequested) break;
                     try { DispatchMessage(msg); }
                     catch (Exception ex) { OpenAxis.Diagnostics.DiagnosticLog.Emit("error", $"OpenAxis listener callback failed: {ex}"); }
                 }
@@ -353,7 +407,9 @@ namespace OpenAxis.Client
             try { return MsgDispatch.Unpack(d); }
             catch (ArgumentException ex)
             {
-                if (d.TryGetValue("type", out var type) && Equals(type, "request") && d.TryGetValue("id", out var id))
+                d.TryGetValue("type", out var type);
+                if (Equals(type, "navigation.marker_styles")) throw new InvalidMarkerStylesException(ex);
+                if (Equals(type, "request") && d.TryGetValue("id", out var id))
                 {
                     long requestId;
                     try { requestId = MsgUtil.LongInteger(id, "request.id"); }
@@ -362,6 +418,11 @@ namespace OpenAxis.Client
                 }
                 throw;
             }
+        }
+
+        private sealed class InvalidMarkerStylesException : ArgumentException
+        {
+            public InvalidMarkerStylesException(ArgumentException cause) : base(cause.Message, cause) { }
         }
 
         private sealed class InvalidRequestException : ArgumentException
@@ -386,6 +447,16 @@ namespace OpenAxis.Client
                 case Buttons buttons: _listener.OnButtons(buttons.Value); break;
                 case MotionStart start: NotifyLifecycle(listener => listener.OnMotionStart(start.GestureId)); break;
                 case MotionEnd end: NotifyLifecycle(listener => listener.OnMotionEnd(end.GestureId)); break;
+                case NavigationMarkerStyles styles:
+                    lock (_markerGate)
+                    {
+                        if (!_navigationAdvertised) break;
+                        // Keep the cache independent of the mutable low-level listener payload.
+                        _markerStyles = NavigationMarkerStyles.Unpack(MessagePackSerializer.Deserialize<Dictionary<string,object>>(
+                            MessagePackSerializer.Serialize(styles.Pack(),SerializerOptions),SerializerOptions));
+                    }
+                    NotifyMarkerStyles(styles);
+                    break;
                 case NavigationState state: navigation.OnNavigationState(state); break;
                 case CameraPose pose: navigation.OnCameraPose(pose); break;
                 case CameraPivot pivot: navigation.OnCameraPivot(pivot); break;
@@ -431,7 +502,12 @@ namespace OpenAxis.Client
             if (state == ConnectionState.Disconnected) { VerificationStatus = null; _verificationExpiry = null; }
             if (state == ConnectionState.Connecting)
                 _disconnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _state = state;
+            lock (_markerGate)
+            {
+                _state = state;
+                _navigationAdvertised = false;
+                _markerStyles = new NavigationMarkerStyles();
+            }
             NotifyLifecycle(listener => listener.OnStateChange(state));
             if (state == ConnectionState.Disconnected) _disconnected.TrySetResult(true);
         }

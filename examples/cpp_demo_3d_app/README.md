@@ -26,7 +26,16 @@ Run the executable with `--smoke output.bmp` to create a hidden OpenGL context,
 render three frames, save the framebuffer and exit.
 `--smoke-diagnostics output.bmp` and `--smoke-diagnostics-ortho output.bmp`
 render offline production evidence and pivots in both projections.
+`--smoke-markers output.bmp` drives a camera and object gesture through the
+session, measures the native framebuffer at controlled 1× and 2× scale, checks
+a stationary style change and gesture-end cleanup, and saves the next gesture.
+The window is hidden and the smoke run uses no server or physical device.
 These checks require graphics support but no device connection.
+
+Run `openaxis_demo --smoke-viewport` on a desktop to open a visible window,
+check its viewport before and after resize, verify the original query
+snapshot and clear the bounds on hide. On macOS it also checks the desktop
+origin after moving the window. Native Wayland reports size without an XID.
 
 CTest covers SDK coordination, loopback transport and shared-scene behavior.
 Live-device behavior needs the manual checks above. Consult

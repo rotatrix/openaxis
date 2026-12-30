@@ -13,6 +13,7 @@
 #include <mutex>
 #include <openaxis/connection_manager.hpp>
 #include <openaxis/diagnostics.hpp>
+#include <openaxis/logging.hpp>
 #include <thread>
 // Credential verification is stubbed in this lifecycle test runtime.
 inline openaxis::Value test_proof(const openaxis::Value &) { return openaxis::Value::object(); }
@@ -87,6 +88,8 @@ int main() try {
             if (!respond_to_hello) return;
             send(ws,
                  {{"type", "hello_ack"}, {"proto", "openaxis/1.0"}, {"server_name", "test-peer"}});
+        } else if (m["type"] == "tags" && m["tags"] == Value::array({"close-for-refresh-test"})) {
+            ws.close();
         } else if (m["type"] == "request" && m["method"] == "q")
             send(ws, {{"type","response"},{"id",m["id"]},{"result",test_proof(m["params"]["c"])}});
         else if (m["type"] == "request" && (m["method"] == "echo" || m["method"] == "command.execute"))
@@ -98,8 +101,18 @@ int main() try {
     const auto host_thread = std::this_thread::get_id();
     OpenAxisClientOptions options{"transport-test", "ws://127.0.0.1:" + std::to_string(port)};
     options.scheduler = &scheduler;
-    options.client_version = "2.3.4";
-    options.target = {{"app", "CAD"}, {"app_version", "2027.1"}};
+    Value fixture;
+    std::ifstream(std::string(OPENAXIS_FIXTURES) + "/logging.json") >> fixture;
+    const auto &metadata_fixture = fixture.at("client_metadata");
+    options.client_name = metadata_fixture.at("client_name");
+    options.client_version = metadata_fixture.at("client_version").get<std::string>();
+    options.target = metadata_fixture.at("target");
+    auto metadata_log = DiagnosticLog::configure("transport-metadata");
+    auto metadata_records = std::make_shared<std::vector<Value>>();
+    metadata_log->sinks.push_back([metadata_records](const auto &, const auto &message) {
+        const std::string prefix = "OpenAxis client metadata: ";
+        if (message.rfind(prefix, 0) == 0) metadata_records->push_back(Value::parse(message.substr(prefix.size())));
+    });
     OpenAxisClient c(options);
     ConnectionMetadata metadata;
     metadata.tags = {"before"};
@@ -119,6 +132,7 @@ int main() try {
     check(connection.status().state == "stopped", "initial status");
     connection.start();
     connection.start(); // Idempotent: one transport attempt.
+    check(metadata_records->size() == 1, "metadata must be logged before networking, once per attempt");
     auto wait = [&](auto condition) {
         auto deadline = std::chrono::steady_clock::now() + 5s;
         while (!condition()) {
@@ -131,6 +145,7 @@ int main() try {
     {
         std::lock_guard<std::mutex> lock(mutex);
         const auto &hello = received.front();
+        check(hello == metadata_records->front(), "diagnostics differ from handshake metadata");
         check(hello.at("client_version") == "2.3.4", "missing client version");
         check(hello.at("target").at("app_version") == "2027.1", "missing application version");
         check(hello.at("sdk").at("name") == "openaxis-cpp" && !hello.at("sdk").at("version").get<std::string>().empty(), "missing SDK identity");
@@ -371,6 +386,40 @@ int main() try {
     check(ready_notifications == 2, "duplicate ready notification after replacement");
     replacement.stop();
 
+    // The socket thread can retire a connection while the host's scheduler is
+    // paused (e.g. a native file dialog). A focus refresh before queued close
+    // delivery must recover without throwing into the host's event loop.
+    OpenAxisClient retired(options);
+    bool provider_failure = false;
+    ConnectionMetadata refresh_snapshot;
+    refresh_snapshot.tags = {"refresh-recovered"};
+    OpenAxisConnectionManager refresh_manager(retired, {[&] {
+        if (provider_failure) throw std::runtime_error("provider bug");
+        return refresh_snapshot;
+    }, {.02, .04, 2, 0}});
+    refresh_manager.start();
+    wait([&] { return refresh_manager.status().state == "ready"; });
+    provider_failure = true;
+    bool provider_threw = false;
+    try { refresh_manager.refresh_metadata(); }
+    catch (const std::runtime_error &e) { provider_threw = std::string(e.what()) == "provider bug"; }
+    check(provider_threw, "explicit refresh hid a metadata provider error");
+    provider_failure = false;
+    retired.send_tags({"close-for-refresh-test"});
+    // Deliberately don't pump the scheduler until the socket refuses a send.
+    const double close_deadline = diagnostic_time() + 3;
+    while (retired.send_focus(false)) {
+        check(diagnostic_time() < close_deadline, "test peer did not close socket");
+        std::this_thread::sleep_for(5ms);
+    }
+    check(retired.connected(), "close event was dispatched during scheduler pause");
+    refresh_manager.refresh_metadata();
+    check(refresh_manager.status().state == "retrying", "retired refresh did not enter recovery");
+    check(refresh_manager.status().error == "metadata connection retired", "retirement reason lost");
+    wait([&] { return refresh_manager.status().state == "ready"; });
+    check(retired.connected(), "delayed close callback retired recovered connection");
+    refresh_manager.stop();
+
     // A missing scheduler is rejected instead of enabling a second dispatch path.
     auto missing_scheduler = options;
     missing_scheduler.scheduler = nullptr;
@@ -388,6 +437,49 @@ int main() try {
         destroyed_sender = temporary.capture_navigation_sender();
     }
     check(!destroyed_sender({{"type", "heartbeat"}}), "sender outlived its client unsafely");
+    // Host callbacks are isolated at asynchronous dispatch/cleanup boundaries.
+    // The error stays observable, and every other request must still complete.
+    auto callback_errors = std::make_shared<std::vector<std::string>>();
+    auto callback_log = DiagnosticLog::configure("callback-test");
+    callback_log->sinks.push_back([callback_errors](const auto &level, const auto &message) {
+        if (level == "error") callback_errors->push_back(message);
+    });
+    callback_log->sinks.push_back([](const auto &, const auto &) { throw std::runtime_error("broken sink"); });
+    OpenAxisClient callback_client(options);
+    int connects = 0, disconnects = 0, completions = 0;
+    callback_client.on_connection = [&](bool connected) {
+        if (connected) ++connects; else ++disconnects;
+        throw std::runtime_error("connection observer bug");
+    };
+    OpenAxisConnectionManager callback_manager(callback_client, {[] { return ConnectionMetadata{}; }});
+    callback_manager.start();
+    wait([&] { return callback_manager.status().state == "ready"; });
+    callback_client.request("echo", Value::object(), [](const auto &, const auto &) {
+        throw std::runtime_error("response callback bug");
+    });
+    callback_client.request("echo", Value::object(), [&](const auto &, const auto &) { ++completions; });
+    wait([&] { return completions == 1; });
+    callback_client.request("unanswered", Value::object(), [](const auto &, const auto &) {
+        throw std::runtime_error("timeout callback bug");
+    }, .01);
+    callback_client.request("unanswered", Value::object(), [&](const auto &, const auto &) { ++completions; }, .02);
+    wait([&] { return completions == 2; });
+    callback_client.request("unanswered", Value::object(), [](const auto &, const auto &) {
+        throw std::runtime_error("disconnect callback bug");
+    }, std::nullopt);
+    callback_client.request("unanswered", Value::object(), [&](const auto &, const auto &) { ++completions; }, std::nullopt);
+    callback_manager.stop();
+    check(completions == 3 && disconnects == 1 && callback_client.state() == ConnectionState::Disconnected,
+          "throwing callback interrupted request cleanup or disconnect");
+    callback_manager.start();
+    wait([&] { return callback_manager.status().state == "ready"; });
+    check(connects == 2, "throwing callback prevented reconnect");
+    callback_manager.stop();
+    for (const auto *expected : {"connection observer bug", "response callback bug", "timeout callback bug", "disconnect callback bug"})
+        check(std::any_of(callback_errors->begin(), callback_errors->end(), [&](const auto &message) {
+            return message.find(expected) != std::string::npos;
+        }), "callback exception detail was hidden");
+    callback_log->sinks.clear();
     server.stop();
     std::cout << "Loopback handshake, metadata replay, RPC, heartbeat and shutdown passed\n";
     return 0;

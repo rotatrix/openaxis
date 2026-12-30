@@ -134,6 +134,8 @@
             case "document.id": return "demo-camera-locomotion";
             case "world.orientation": return { forward: [0, 1, 0], up: [0, 0, 1], handedness: "right" };
             case "camera.pose": return pose;
+            // DOM offsets do not locate the native browser client area.
+            case "viewport.bounds": return UNAVAILABLE;
             case "viewport.aspect": return camera.aspect;
             case "navigation.preferences": return { lock_roll: true, lock_translation_plane: true };
             case "navigation.translation_scale": return 10;

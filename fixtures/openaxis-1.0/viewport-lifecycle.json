@@ -1,0 +1,8 @@
+{
+  "bounds": { "coordinate_space": "client-relative", "rect": { "x": -2, "y": 24, "width": 800, "height": 600 } },
+  "phases": ["connect without context", "discover viewport", "bind and resize", "detect context loss", "reconnect without context"],
+  "reports": {
+    "auto": [[], ["idle"], ["bound"], ["clear"], []],
+    "declared": [["clear"], ["idle"], ["bound"], ["clear"], ["clear"]]
+  }
+}

@@ -13,7 +13,8 @@ integration connects through an SDK and applies input to your application's nati
 APIs. It can receive server-computed camera and object poses through Navigation,
 or interpret logical axis rates through Axis Streaming.
 
-**Release status:** OpenAxis 1.0 Release Candidate 1. See
+**OpenAxis SDK 1.1.0** supports [OpenAxis protocol 1.1](SPEC.md).
+All four SDKs use the wire identifier `openaxis/1.0`. See
 [compatibility and language support](https://openaxis.rotatrix.com/reference/language-support/)
 for supported environments and versioning.
 

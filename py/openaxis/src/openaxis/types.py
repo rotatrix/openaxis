@@ -1,4 +1,4 @@
-"""Typed OpenAxis 1.0 wire messages."""
+"""Typed wire messages for the OpenAxis protocol."""
 
 from __future__ import annotations
 
@@ -37,6 +37,8 @@ __all__ = [
     "MotionEnd",
     "MotionCancel",
     "ViewportSettled",
+    "ViewportBounds",
+    "NavigationMarkerStyles",
     "Buttons",
     "Frame",
     "CameraNavigationState",
@@ -497,6 +499,44 @@ class MotionCancel(Msg):
         )
 
 
+def _viewport_bounds_value(value: dict) -> dict:
+    bounds = _req(value, "bounds", "viewport.bounds")
+    if bounds is None:
+        return {"bounds": None}
+    rect = _req(bounds, "rect", "bounds")
+    x, y = _numbers((_req(rect, "x", "rect"), _req(rect, "y", "rect")), "rect.origin")
+    result = {"coordinate_space": _string(_req(bounds, "coordinate_space", "bounds"), "bounds.coordinate_space"),
+              "rect": {"x": x, "y": y, "width": _positive(_req(rect, "width", "rect"), "rect.width"),
+                       "height": _positive(_req(rect, "height", "rect"), "rect.height")}}
+    if "window" in bounds:
+        window = bounds["window"]
+        result["window"] = {"kind": _string(_req(window, "kind", "window"), "window.kind"),
+                            "id": _string(_req(window, "id", "window"), "window.id")}
+        kind, identifier = result["window"]["kind"], result["window"]["id"]
+        maximum = "18446744073709551615" if kind == "win32-hwnd" else "4294967295" if kind in ("x11-xid", "macos-window-number") else None
+        if maximum is not None and (not identifier.isascii() or not identifier.isdecimal() or identifier[0] == "0"
+                                    or len(identifier) > len(maximum) or (len(identifier) == len(maximum) and identifier > maximum)):
+            raise ValueError("window.id must be a canonical unsigned decimal native window ID")
+    return {"bounds": result}
+
+
+@dataclass(frozen=True)
+class ViewportBounds(Msg):
+    TYPE: ClassVar[str] = "viewport.bounds"
+    bounds: dict | None = None
+    gesture_id: int | None = None
+
+    def pack(self) -> dict:
+        result = {"type": self.TYPE, **_viewport_bounds_value({"bounds": self.bounds})}
+        if self.gesture_id is not None:
+            result["gesture_id"] = _integer(self.gesture_id, "viewport.bounds.gesture_id")
+        return result
+
+    @classmethod
+    def unpack(cls, value: dict) -> Self:
+        return cls(**_viewport_bounds_value(value), gesture_id=_integer(value["gesture_id"], "viewport.bounds.gesture_id") if "gesture_id" in value else None)
+
+
 @dataclass(frozen=True)
 class ViewportSettled(Msg):
     TYPE: ClassVar[str] = "viewport.settled"
@@ -771,22 +811,45 @@ class CameraDelta(Msg):
 
 
 @dataclass(frozen=True)
-class CameraPivot(Msg):
-    TYPE: ClassVar[str] = "camera.pivot"
-    gesture_id: int = 0
-    point: tuple[float, float, float] = (0.0, 0.0, 0.0)
+class NavigationMarkerStyles(Msg):
+    TYPE: ClassVar[str] = "navigation.marker_styles"
+    roles: dict = field(default_factory=dict)
 
     def pack(self) -> dict:
-        _integer(self.gesture_id, "camera.pivot.gesture_id")
-        _vec3(self.point, "camera.pivot.point")
+        if not isinstance(self.roles, dict):
+            raise ValueError("navigation.marker_styles.roles must be a map")
+        return super().pack()
+
+    @classmethod
+    def unpack(cls, value: dict) -> Self:
+        return cls(roles=_req(value, "roles", cls.TYPE))
+
+
+@dataclass(frozen=True)
+class _Pivot(Msg):
+    gesture_id: int = 0
+    point: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    anchor: tuple[float, float, float] | None = None
+
+    def pack(self) -> dict:
+        _integer(self.gesture_id, f"{self.TYPE}.gesture_id")
+        _vec3(self.point, f"{self.TYPE}.point")
+        if self.anchor is not None:
+            _vec3(self.anchor, f"{self.TYPE}.anchor")
         return super().pack()
 
     @classmethod
     def unpack(cls, value: dict) -> Self:
         return cls(
-            gesture_id=_integer(_req(value, "gesture_id", "camera.pivot"), "camera.pivot.gesture_id"),
-            point=_vec3(_req(value, "point", "camera.pivot"), "camera.pivot.point"),
+            gesture_id=_integer(_req(value, "gesture_id", cls.TYPE), f"{cls.TYPE}.gesture_id"),
+            point=_vec3(_req(value, "point", cls.TYPE), f"{cls.TYPE}.point"),
+            anchor=_vec3(value["anchor"], f"{cls.TYPE}.anchor") if value.get("anchor") is not None else None,
         )
+
+
+@dataclass(frozen=True)
+class CameraPivot(_Pivot):
+    TYPE: ClassVar[str] = "camera.pivot"
 
 
 @dataclass(frozen=True)
@@ -863,22 +926,8 @@ class ObjectDelta(Msg):
 
 
 @dataclass(frozen=True)
-class ObjectPivot(Msg):
+class ObjectPivot(_Pivot):
     TYPE: ClassVar[str] = "object.pivot"
-    gesture_id: int = 0
-    point: tuple[float, float, float] = (0.0, 0.0, 0.0)
-
-    def pack(self) -> dict:
-        _integer(self.gesture_id, "object.pivot.gesture_id")
-        _vec3(self.point, "object.pivot.point")
-        return super().pack()
-
-    @classmethod
-    def unpack(cls, value: dict) -> Self:
-        return cls(
-            gesture_id=_integer(_req(value, "gesture_id", "object.pivot"), "object.pivot.gesture_id"),
-            point=_vec3(_req(value, "point", "object.pivot"), "object.pivot.point"),
-        )
 
 
 MSG_TYPES: dict[str, type[Msg]] = {
@@ -899,12 +948,14 @@ MSG_TYPES: dict[str, type[Msg]] = {
         MotionEnd,
         MotionCancel,
         ViewportSettled,
+        ViewportBounds,
         Buttons,
         Frame,
         NavigationState,
         CameraPose,
         CameraDelta,
         CameraPivot,
+        NavigationMarkerStyles,
         ObjectPose,
         ObjectDelta,
         ObjectPivot,

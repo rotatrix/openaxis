@@ -3,7 +3,7 @@ using System.Collections.Generic;
 namespace OpenAxis.Client
 {
     /// <summary>
-    /// Receives OpenAxis 1.0 messages. Callbacks run serially on the client's receive task;
+    /// Receives OpenAxis protocol messages. Callbacks run serially on the client's receive task;
     /// implementations should return promptly and marshal application work to the required thread.
     /// </summary>
     public interface IOpenAxisListener
@@ -31,13 +31,19 @@ namespace OpenAxis.Client
         void OnError(string code, string message);
     }
 
-    public class OpenAxisListenerBase : IOpenAxisListener
+    public interface INavigationMarkerStylesListener
+    {
+        void OnNavigationMarkerStyles(NavigationMarkerStyles snapshot);
+    }
+
+    public class OpenAxisListenerBase : IOpenAxisListener, INavigationMarkerStylesListener
     {
         public virtual void OnFrame(Frame frame) { }
         public virtual void OnButtons(int value) { }
         public virtual void OnMotionStart(long gestureId) { }
         public virtual void OnMotionEnd(long gestureId) { }
         public virtual void OnNavigationState(NavigationState state) { }
+        public virtual void OnNavigationMarkerStyles(NavigationMarkerStyles snapshot) { }
         public virtual void OnCameraPose(CameraPose pose) { }
         public virtual void OnCameraPivot(CameraPivot pivot) { }
         public virtual void OnObjectPose(ObjectPose pose) { }

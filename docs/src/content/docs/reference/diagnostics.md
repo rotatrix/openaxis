@@ -79,12 +79,20 @@ returns detached display data and does not read the application or perform picks
 | `lines`: `text`, `tone` | `Lines`: `Text`, `Tone` | Formatted query, write and correction results |
 | `segments`: `start`, `end`, `tone`, `width` | `Segments`: `Start`, `End`, `Tone`, `Width` | World-space drawing primitives |
 | `markers`: `label`, `point`, `tone` | `Markers`: `Name`, `X`, `Y`, `Tone` | Screen-space crosshairs and labels |
+| `boxes`: `minimum`, `maximum`, `label`, `tone` | `Boxes`: `Minimum`, `Maximum`, `Label`, `Tone` | Label metadata for distinct hierarchy boxes |
 | `revision` | `Revision` | Mutation counter for redraw coalescing |
 | `expires_at` | `ExpiresAt` | Next monotonic expiry deadline, or `None` / `null` |
 
-TypeScript uses `context`, `lines`, `segments`, `markers`, `revision` and
+TypeScript uses `context`, `lines`, `segments`, `markers`, `boxes`, `revision` and
 `expiresAt`. Its row, segment and marker fields match the Python names. The
 context remains an opaque application identity; it is not cloned.
+
+When a query includes a usable `bounds_path`, all four SDKs
+supply one `DiagnosticBox` per distinct world-space extent.
+Use the boxes for labels and the existing segments for outlines. With no usable
+path, the box list is empty.
+See [hierarchy labels](/reference/diagnostic-rendering/#hierarchy-labels) and
+[language support](/reference/language-support/) for current coverage.
 
 Resolve tones with `COLORS[tone]` / `DiagnosticPalette.Color(tone)`, which supply
 RGB channels from 0 to 255. TypeScript uses `DIAGNOSTIC_COLORS[tone]`.
@@ -131,14 +139,15 @@ The session feeds actual query and write results automatically and shares its
 | `set_context(string)` | Bound native view/edit identity; replaced contexts hide old query geometry |
 | `pick(request_id, name, PickEvidence)` | Legacy manual evidence API; prefer resolver `markerPosition` |
 | `pick(name, PickEvidence)` | Legacy overload using the currently resolving synchronous query |
-| `presentation()` | Detached `DiagnosticPresentation`: context, lines, segments, markers, revision, optional `expires_at` |
+| `presentation()` | Detached `DiagnosticPresentation`: context, lines, segments, markers, boxes, revision, optional `expires_at` |
 | `history()` | Detached bounded history with monotonic time, level and message |
 | `diagnostic_colors()` | Shared semantic RGB palette |
 
 `DiagnosticLine` contains `text` and `tone`. `DiagnosticSegment` contains world
-`start`, `end`, `tone` and logical-pixel `width`. `DiagnosticMarker` contains
+`start`, `end`, `tone`, logical-pixel `width` and `opacity`. `DiagnosticMarker` contains
 `label`, a two-component screen `point`, and `tone`. Coincident samples with the
-same tone share one marker and newline-separated labels.
+same tone share one marker and newline-separated labels. `DiagnosticBox` contains
+world-space `minimum` and `maximum`, a merged `label` and its `tone`.
 
 Collector, logger and legacy session-observer exceptions are isolated from
 navigation. Unknown readback is represented without cancelling the gesture.

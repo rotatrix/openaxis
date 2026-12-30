@@ -17,6 +17,7 @@ namespace OpenAxis.Client
         // without point is a tested miss, not an available ordered candidate.
         internal static object? WireFactValue(string name, object? value)
         {
+            if (name == "viewport.bounds" && value != null && !ReferenceEquals(value, Unavailable)) return ViewportBounds.NormalizeValue(value);
             if ((name == "pick.cursor" || name == "pick.viewport_center" || name == "pick.cursor.selection" || name == "pick.viewport_center.selection") && value is IDictionary<string, object> pick)
             {
                 if (!pick.TryGetValue("point", out var point) || point == null) return Unavailable;

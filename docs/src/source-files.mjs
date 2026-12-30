@@ -30,6 +30,7 @@ const paths = [
   'typescript_demo_3d_app/application.ts',
   'typescript_demo_3d_app/integration.ts',
   'typescript_demo_3d_app/main.ts',
+  'typescript_demo_3d_app/marker-layer.ts',
   'csharp_demo_3d_app/DemoScene.cs',
 ];
 

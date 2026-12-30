@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum
 
+from ._connection_retired import ConnectionRetiredError
 from .types import Capabilities, ConnectionState, Focus, Subscribe, Tags, PROTO_VERSION
 from .diagnostics import format_event
 
@@ -76,6 +77,7 @@ class OpenAxisConnectionManager:
         self._log_sink = log or (lambda level, message: getattr(_log, level)(message))
         self._task: asyncio.Task | None = None
         self._metadata_lock = asyncio.Lock()
+        self._retired: asyncio.Future | None = None
         self.state = ConnectionManagerState.STOPPED
         self._outage_logged = False
 
@@ -124,7 +126,14 @@ class OpenAxisConnectionManager:
     async def refresh_metadata(self):
         """Send the latest full snapshot when ready; reconnect always reads anew."""
         if self.state is ConnectionManagerState.READY:
-            await self._announce()
+            retired = self._retired
+            try:
+                await self._announce()
+            except ConnectionRetiredError as error:
+                # Signal only the captured attempt. Its owner performs cleanup;
+                # a delayed refresh must never disconnect a replacement socket.
+                if retired is not None and not retired.done():
+                    retired.set_result(error)
 
     async def run(self):
         """Run until cancelled. A second concurrent run is an error."""
@@ -135,6 +144,7 @@ class OpenAxisConnectionManager:
         try:
             while True:
                 error = None
+                retired = self._retired = asyncio.get_running_loop().create_future()
                 self._notify(ConnectionManagerState.CONNECTING)
                 try:
                     async with asyncio.timeout(self._startup_timeout):
@@ -144,10 +154,19 @@ class OpenAxisConnectionManager:
                         raise ConnectionError("Connection lost during startup")
                     self._notify(ConnectionManagerState.READY)
                     delay = self._retry.initial_delay
-                    await self.client.wait_disconnected()
+                    closed = asyncio.create_task(self.client.wait_disconnected())
+                    try:
+                        await asyncio.wait((closed, retired), return_when=asyncio.FIRST_COMPLETED)
+                        if retired.done():
+                            raise retired.result()
+                        await closed
+                    finally:
+                        closed.cancel()
+                        await asyncio.gather(closed, return_exceptions=True)
                 except Exception as exc:
                     error = exc
                 finally:
+                    retired.cancel()
                     # Also cleans up cancellation during handshake or wrapper setup.
                     await self.client.disconnect()
                 actual_delay = min(self._retry.max_delay, delay * random.uniform(

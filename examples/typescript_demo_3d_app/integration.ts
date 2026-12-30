@@ -8,8 +8,11 @@ import {
   configureLogging,
   DIAGNOSTIC_COLORS,
   type CameraPoseValue,
+  type NavigationMarker,
+  type NavigationTarget,
   type ObjectPoseValue,
   type Vec3,
+  type ViewportSample,
   type NavigationAdapter,
   type NavigationObjectAdapter,
   type ConnectionMetadata,
@@ -23,7 +26,7 @@ export interface Bounds {
   max: Vec3;
 }
 export interface PickSample {
-  hit?: { point: Vec3; bounds: Bounds };
+  hit?: { point: Vec3; bounds: Bounds; bounds_path: { bounds: Bounds }[] };
   target?: object;
   // Absent when no test ran (for example, no selection or invalid viewport pixel).
   ray?: [Vec3, Vec3];
@@ -45,11 +48,12 @@ export interface MyApplication {
   edit?: MyEdit;
   readCamera(): CameraPoseValue;
   writeCamera(pose: CameraPoseValue): boolean;
+  viewportSample?(): ViewportSample;
   viewport(): { width: number; height: number; cursor?: [number, number] };
   bounds(selectionOnly: boolean): Bounds | undefined;
   // Pixels relative to the viewport, Y down; exclude overlays from picks/bounds.
-  pick(pixel: [number, number], selectionOnly: boolean): PickSample;
-  showPivot(point: Vec3 | undefined, object?: boolean): void;
+  pick(pixel: [number, number], selectionOnly: boolean, objectsOnly?: boolean): PickSample;
+  showNavigationMarkers(context: object, target: NavigationTarget, markers: readonly NavigationMarker[]): void;
   readObject(edit: MyEdit): ObjectPoseValue;
   writeObject(edit: MyEdit, pose: ObjectPoseValue): boolean;
   objectBounds(edit: MyEdit): Bounds;
@@ -81,15 +85,22 @@ export class MyNavigationAdapter implements NavigationAdapter<MyApplication> {
       realizedPose: success ? structuredClone(context.readCamera()) : undefined,
     };
   }
-  showPivot(context: MyApplication, point: Vec3 | undefined) {
-    context.showPivot(point);
+  showNavigationMarkers(context: MyApplication, target: NavigationTarget, markers: readonly NavigationMarker[]) {
+    if (!markers.length || this.isCurrent(context))
+      context.showNavigationMarkers(context, target, markers);
   }
 }
 // #endregion camera
 
 // #region query
 export class MyQueryCapture {
+  private model: Bounds | null | undefined;
+  private modelBounds = () => {
+    if (this.model === undefined) this.model = this.app.bounds(false) ?? null;
+    return this.model ?? undefined;
+  };
   private camera: CameraPoseValue;
+  private readonly sample?: ViewportSample;
   private width: number;
   private height: number;
   private cursor?: [number, number];
@@ -98,6 +109,7 @@ export class MyQueryCapture {
     private app: MyApplication,
   ) {
     this.camera = structuredClone(app.readCamera());
+    this.sample = app.viewportSample?.();
     const { width, height, cursor } = structuredClone(app.viewport());
     this.width = width;
     this.height = height;
@@ -118,9 +130,11 @@ export class MyQueryCapture {
     if (name === "camera.pose") return structuredClone(this.camera);
     if (name === "world.orientation")
       return { forward: [0, 0, -1], up: [0, 1, 0], handedness: "right" };
-    if (name === "model.bounds") return this.app.bounds(false) ?? UNAVAILABLE;
+    if (name === "model.bounds") return this.modelBounds() ?? UNAVAILABLE;
     if (name === "selection.bounds")
       return this.app.bounds(true) ?? UNAVAILABLE;
+    // Only an embedding host can supply native bounds for a browser canvas.
+    if (name === "viewport.bounds") return this.sample?.fact() ?? UNAVAILABLE;
     if (this.width <= 0 || this.height <= 0) return UNAVAILABLE;
     // World units per quarter ball turn in Rotatrix at unit gain.
     if (name === "navigation.translation_scale") return 4.0;
@@ -173,8 +187,9 @@ export class MyObjectAdapter implements NavigationObjectAdapter<MyEdit> {
     const success = this.app.writeObject(edit, desired);
     return { success, realizedPose: success ? this.read(edit) : undefined };
   }
-  showPivot(_edit: MyEdit, point: Vec3 | undefined) {
-    this.app.showPivot(point, true);
+  showNavigationMarkers(edit: MyEdit, target: NavigationTarget, markers: readonly NavigationMarker[]) {
+    if (!markers.length || this.isCurrent(edit))
+      this.app.showNavigationMarkers(edit, target, markers);
   }
 }
 
@@ -364,8 +379,6 @@ export class MyOpenAxisIntegration {
       this.session.close();
       // The default scheduler drains marker cleanup in a microtask.
       await new Promise<void>((resolve) => queueMicrotask(resolve));
-      this.app.showPivot(undefined);
-      this.app.showPivot(undefined, true);
       this.diagnostics.clear();
     }
   }

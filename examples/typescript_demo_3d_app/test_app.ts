@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import * as THREE from "three";
-import { NavigationQuery, OpenAxisClient, UNAVAILABLE } from "@openaxis/sdk";
+import { DEFAULT_MARKER_STYLES, NavigationQuery, OpenAxisClient, UNAVAILABLE, viewport } from "@openaxis/sdk";
 import { MyApplication, wheelSteps, type SceneData } from "./application.js";
 import {
   MyOpenAxisIntegration,
@@ -342,6 +342,14 @@ test("SDK queries preserve camera snapshots, unavailable cursor and pixel diagno
   app.select(app.objects[0]);
   app.pointerMove(point());
   integration.diagnostics.setEnabled(true);
+  const bounds = app.bounds.bind(app);
+  let modelReads = 0;
+  app.bounds = (selectionOnly) => {
+    if (!selectionOnly) modelReads++;
+    return bounds(selectionOnly);
+  };
+  d.query(["pick.cursor", "pick.cursor.selection"]);
+  assert.equal(modelReads, 0);
   const values = d.query([
     "viewport.cursor",
     "pick.cursor",
@@ -349,8 +357,22 @@ test("SDK queries preserve camera snapshots, unavailable cursor and pixel diagno
     "model.bounds",
     "navigation.translation_scale",
   ]).result.values;
+  assert.equal(modelReads, 1);
   assert.deepEqual(values["viewport.cursor"], [0, 0]);
   assert.deepEqual(values["pick.cursor"].point, [0, 0, 1]);
+  assert.deepEqual(values["pick.cursor"].bounds_path, [
+    { bounds: values["pick.cursor"].bounds },
+  ]);
+  assert.equal(capture.resolve("viewport.bounds"), UNAVAILABLE);
+
+  // A native embedding can provide a location. Resizing cannot mutate a captured query.
+  const initial = viewport.desktopRelative({ x: -80, y: 120, width: 960, height: 720 });
+  let current = initial;
+  const embedded = Object.assign(Object.create(app), { viewportSample: () => current });
+  const located = new MyQueryCapture(embedded);
+  current = viewport.clear();
+  assert.deepEqual(located.resolve("viewport.bounds"), initial.fact());
+  assert.deepEqual(new MyQueryCapture(embedded).resolve("viewport.bounds"), { bounds: null });
   assert.equal(values["navigation.translation_scale"], 4);
   const frame = integration.diagnostics.presentation();
   assert.deepEqual(frame.markers[0].point, [450, 300]);
@@ -399,13 +421,31 @@ test("selection tags stay camera-only; edits and independent SDK pose streams ow
   assert.deepEqual(app.readObject(app.edit!).t, [1, 2, 3]);
   d.send("onCameraPivot", { gesture_id: 7, point: [0, 0, 0] });
   d.send("onObjectPivot", { gesture_id: 7, point: [1, 2, 3] });
-  const pivots = (app as any).pivots;
-  assert.ok(pivots.every((p: any) => p.visible));
-  app.render();
-  const size = pivots[0].scale.x;
-  pivots[0].position.z = -10;
-  app.render();
-  near(pivots[0].scale.x, size * 2);
+  const find = (name: string) => {
+    app.render();
+    return app.scene.getObjectByName(name);
+  };
+  assert.ok(find("camera.pivot") && find("object.pivot"));
+  assert.equal(find("camera.anchor"), undefined);
+  d.send("onCameraPivot", { gesture_id: 7, point: [0, 0, 0], anchor: [1, 0, 0] });
+  const anchor = find("camera.anchor")!;
+  const materials = anchor.children.map(mesh => (mesh as THREE.Mesh).material as THREE.MeshBasicMaterial);
+  assert.deepEqual(materials.map(m => [m.depthFunc, m.opacity, m.depthWrite]), [
+    [THREE.LessEqualDepth, 1, false], [THREE.GreaterDepth, .2, false],
+  ]);
+  assert.deepEqual(anchor.position.toArray(), [1, 0, 0]);
+  const glyph = materials[0].map as THREE.DataTexture;
+  const center = (Math.floor(glyph.image.height / 2) * glyph.image.width + Math.floor(glyph.image.width / 2)) * 4;
+  assert.equal(glyph.image.data[center + 3], 0);
+  assert.ok(glyph.image.data.includes(255));
+  d.send("onCameraPivot", { gesture_id: 7, point: [0, 0, 0], anchor: [2, 0, 0] });
+  assert.equal(find("camera.anchor"), anchor);
+  assert.deepEqual(anchor.position.toArray(), [2, 0, 0]);
+  d.send("onCameraPivot", { gesture_id: 7, point: [0, 0, 0], anchor: [0, 0, 0] });
+  assert.equal(find("camera.anchor"), undefined);
+  const size = find("camera.pivot")!.scale.x;
+  d.send("onCameraPivot", { gesture_id: 7, point: [0, 0, -10] });
+  near(find("camera.pivot")!.scale.x, size * 2);
   app.finishEdit(false);
   app.select(app.objects[0]);
   app.beginEdit();
@@ -423,7 +463,12 @@ test("selection tags stay camera-only; edits and independent SDK pose streams ow
     r: [0, 0, 0],
   });
   assert.deepEqual(app.readObject(app.edit!).t, [0, 0, 0]);
-  assert.ok(pivots.every((p: any) => !p.visible));
+  assert.ok(!find("camera.pivot") && !find("object.pivot"));
+  const marker = { role: "pivot" as const, point: [1, 2, 3] as const, style: DEFAULT_MARKER_STYLES.pivot };
+  adapter.showNavigationMarkers(app.edit!, "object", [marker]);
+  adapter.showNavigationMarkers(old, "object", []);
+  adapter.showNavigationMarkers(old, "object", [{ ...marker, point: [9, 9, 9] }]);
+  assert.deepEqual(find("object.pivot")?.position.toArray(), [1, 2, 3]);
 });
 
 test("native changes preserve independent SDK acknowledgement barriers and projection rebasing", async (t) => {

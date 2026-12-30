@@ -18,11 +18,14 @@ export type DiagnosticTone = keyof typeof DIAGNOSTIC_COLORS;
 export interface DiagnosticLine { text: string; tone: DiagnosticTone }
 export interface DiagnosticSegment { start: Point; end: Point; tone: DiagnosticTone; width: number; opacity: number }
 export interface DiagnosticMarker { label: string; point: [number,number]; tone: DiagnosticTone }
+export interface DiagnosticBox { minimum: Point; maximum: Point; label: string; tone: DiagnosticTone }
 export interface DiagnosticPresentation {
   /** Opaque application identity; never dereferenced or cloned. */
   context: unknown;
   lines: DiagnosticLine[];
   segments: DiagnosticSegment[];
+  /** Outlines are already in segments. Boxes supply label text and world extents. */
+  boxes: DiagnosticBox[];
   markers: DiagnosticMarker[];
   revision: number;
   /** Monotonic seconds. Expiry alone does not emit onChanged. */
@@ -58,6 +61,78 @@ function tone(name: string): DiagnosticTone {
   return ({ "selection.bounds": "selection", "model.bounds": "model", "object.bounds": "object", "object.pose": "object",
     "scene.cursor": "target", "sketch.plane": "sketch", "camera.view_target": "target" } as Record<string,DiagnosticTone>)[name] ?? "text";
 }
+function corners(low: Point, high: Point): Point[] {
+  const result: Point[] = [];
+  for (const x of [low[0], high[0]]) for (const y of [low[1], high[1]])
+    for (const z of [low[2], high[2]]) result.push([x,y,z]);
+  return result;
+}
+
+export function boxLabelPositions(
+  boxes: readonly DiagnosticBox[],
+  project: (point: Point) => readonly [number, number] | undefined,
+  size: readonly [number, number],
+): readonly { box: DiagnosticBox; x: number; y: number }[] {
+  const [width, height] = size;
+  const placed: { box: DiagnosticBox; x: number; y: number }[] = [];
+  const visible = (p?: readonly [number, number]): p is readonly [number, number] =>
+    !!p && p[0] >= 0 && p[0] < width && p[1] >= 0 && p[1] < height;
+  for (const box of boxes) {
+    let pixel: readonly [number, number] | undefined;
+    for (const corner of corners(box.minimum, box.maximum)) {
+      const p = project(corner);
+      if (visible(p) && (!pixel || p[1] > pixel[1] || (p[1] === pixel[1] && p[0] > pixel[0]))) pixel = p;
+    }
+    if (!pixel) {
+      const center = box.minimum.map((lo,i) => (lo + box.maximum[i]!) / 2) as Point;
+      pixel = project(center);
+      if (!visible(pixel)) continue;
+    }
+    const labelWidth = 8 * box.label.length;
+    const x = Math.max(4, Math.min(pixel[0] + 6, width - labelWidth - 4));
+    let y = Math.max(16, Math.min(pixel[1] + 14, height - 4));
+    while (y >= 31 && placed.some(p => x < p.x + 8*p.box.label.length && p.x < x + labelWidth && Math.abs(y-p.y) < 15)) y -= 15;
+    placed.push({ box, x, y });
+  }
+  return placed;
+}
+
+function hierarchyBoxes(facts: Map<string, Fact>): DiagnosticBox[] {
+  const paths = new Map<string, {index: number; bounds: [Point,Point]}[]>();
+  for (const [name, fact] of facts) {
+    const path = record(fact.value).bounds_path;
+    if (!name.startsWith("pick.") || !Array.isArray(path)) continue;
+    const entries = path.flatMap((entry, index) => {
+      const b = bounds(record(entry).bounds);
+      return b ? [{ index, bounds: b }] : [];
+    });
+    if (entries.length) paths.set(name, entries);
+  }
+  if (!paths.size) return [];
+  const qualify = new Set([...paths.values()].map(path => JSON.stringify(path))).size > 1;
+  const grouped = new Map<string, { bounds: [Point,Point]; labels: Set<string>; tone: DiagnosticTone }>();
+  function add(b: [Point,Point], label: string, color: DiagnosticTone, named = false) {
+    const key = JSON.stringify(b);
+    const item = grouped.get(key);
+    if (item) {
+      item.labels.add(label);
+      if (named) item.tone = color;
+    } else grouped.set(key, { bounds: b, labels: new Set([label]), tone: color });
+  }
+  for (const [name, entries] of paths) for (const {index, bounds} of entries)
+    add(bounds, qualify ? `${name}[${index}]` : String(index), tone(name));
+  for (const [name, fact] of facts) {
+    const nested = bounds(record(fact.value).bounds);
+    if (nested) add(nested, qualify ? name + " bounds" : name.startsWith("pick.") ? "pick bounds" : name, tone(name));
+  }
+  for (const [name, fact] of facts) {
+    const named = bounds(fact.value);
+    if (named) add(named, name.replace(/\.bounds$/, ""), tone(name), true);
+  }
+  return [...grouped.values()].map(({ bounds: [minimum,maximum], labels, tone }) =>
+    ({ minimum, maximum, label: [...labels].join(" · "), tone }));
+}
+
 const short = (n: number) => Number(n.toPrecision(3)).toString();
 
 /** Passive, renderer-independent evidence. All operations belong to the session thread. */
@@ -94,7 +169,7 @@ export class NavigationDiagnostics {
   bind(comparison: PoseComparison = comparePoses, objectComparison: ObjectPoseComparison = compareObjectPoses): void {
     this.comparison = comparison; this.objectComparison = objectComparison;
   }
-  private touch(): void { this.version++; try { this.onChanged?.() } catch { /* passive */ } }
+  private touch(): void { this.version++; try { this.onChanged?.() } catch (error) { emitDiagnosticLog("error", `Navigation diagnostic callback failed: ${String(error)}`) } }
   private reset(): void {
     this.query = undefined; this.context = undefined; this.status = undefined;
     this.writes.clear(); this.corrections.clear(); this.entries = [];
@@ -113,11 +188,11 @@ export class NavigationDiagnostics {
     }
   }
   observe<K extends keyof NavigationEventMap>(event: K, values: NavigationEventMap[K]): void {
-    try { this.consume({ event, values } as NavigationEvent) } catch { /* A diagnostic failure cannot fail navigation. */ }
+    try { this.consume({ event, values } as NavigationEvent) } catch (error) { emitDiagnosticLog("error", `Navigation diagnostic collection failed: ${String(error)}`) }
   }
   private log(level: DiagnosticLevel, message: string, retain = true): void {
     if (level !== "debug" || this.options.logLevel === "debug") {
-      try { (this.options.log ?? emitDiagnosticLog)(level, message) } catch { /* passive */ }
+      try { (this.options.log ?? emitDiagnosticLog)(level, message) } catch (error) { emitDiagnosticLog("error", `Navigation diagnostic callback failed: ${String(error)}`) }
     }
     if (this.active && retain) {
       this.entries.push({ time: this.clock(), level, message });
@@ -211,7 +286,7 @@ export class NavigationDiagnostics {
   }
 
   presentation(): DiagnosticPresentation {
-    const frame: DiagnosticPresentation = { context: this.active ? this.context : undefined, lines: [], segments: [], markers: [], revision: this.version };
+    const frame: DiagnosticPresentation = { context: this.active ? this.context : undefined, lines: [], segments: [], boxes: [], markers: [], revision: this.version };
     if (!this.active) return frame;
     const { lines, segments, markers } = frame, q = this.query;
     const line = (text: string, tone: DiagnosticTone = "text") => lines.push({ text, tone });
@@ -231,10 +306,10 @@ export class NavigationDiagnostics {
         if (b) { scale = Math.max(.0001, Vec3.fromArray(b[1]).sub(Vec3.fromArray(b[0])).length() * .1); break }
       }
       const box = (b: [Point,Point], color: DiagnosticTone) => {
-        const corners: Point[] = [];
-        for (const x of [b[0][0],b[1][0]]) for (const y of [b[0][1],b[1][1]]) for (const z of [b[0][2],b[1][2]]) corners.push([x,y,z]);
-        corners.forEach((start,i) => { for (const bit of [1,2,4]) if (!(i & bit)) segment(start,corners[i | bit]!,color,1,.35) });
+        const vertices = corners(...b);
+        vertices.forEach((start,i) => { for (const bit of [1,2,4]) if (!(i & bit)) segment(start,vertices[i | bit]!,color,1,.35) });
       };
+      frame.boxes = hierarchyBoxes(q.facts);
       for (const [name,f] of q.facts) {
         const v = record(f.value), color = tone(name);
         if (name === "world.orientation") {
@@ -263,13 +338,14 @@ export class NavigationDiagnostics {
             }
           }
         }
-        const b = bounds(f.value); if (b) box(b,color);
+        const b = bounds(f.value); if (b && !frame.boxes.length) box(b,color);
         const p = name === "camera.view_target" || name === "scene.cursor" ? point(f.value) : point(v.point);
         if (p) for (let axis = 0; axis < 3; axis++) {
           const a: Point = [...p], b: Point = [...p]; a[axis]! -= scale * .08; b[axis]! += scale * .08; segment(a,b,color,1,.35);
         }
-        const nested = bounds(v.bounds); if (nested) box(nested,color);
+        const nested = bounds(v.bounds); if (nested && !frame.boxes.length) box(nested,color);
       }
+      for (const entry of frame.boxes) box([entry.minimum,entry.maximum],entry.tone);
       for (const [name,pick] of q.picks) {
         if (pick.screen) {
           const p = pick.screen, color = tone(name);

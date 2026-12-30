@@ -133,7 +133,7 @@ namespace OpenAxis.ConformanceTests
             }
         }
 
-        private sealed class Adapter : INavigationAdapter
+        private class Adapter : INavigationAdapter
         {
             internal object Context = new object();
             internal CameraPoseValue Camera = Value(10);
@@ -141,6 +141,7 @@ namespace OpenAxis.ConformanceTests
             internal readonly List<string> Facts = new List<string>();
             internal readonly List<Vec3?> Pivots = new List<Vec3?>();
             internal Action? OnFact, OnWrite;
+            internal object? Viewport = NavigationQuery.Unavailable;
             internal bool ReadFail;
             internal NavigationSession Session = null!;
             private readonly int _thread = Thread.CurrentThread.ManagedThreadId;
@@ -176,6 +177,7 @@ namespace OpenAxis.ConformanceTests
                 {
                     _adapter.CheckHost(); _adapter.Facts.Add(name);
                     var callback = _adapter.OnFact; _adapter.OnFact = null; callback?.Invoke();
+                    if (name == "viewport.bounds") return _adapter.Viewport;
                     if (name == "camera.pose") return new Dictionary<string, object>
                         { ["t"] = new[] { _adapter.Camera.Position.X, 0.0, 0.0 }, ["r"] = new double[3], ["fov"] = 1.0 };
                     if (name == "pick.cursor") return new[] { 1.0, 2.0, 3.0 };
@@ -188,7 +190,7 @@ namespace OpenAxis.ConformanceTests
         private sealed class Harness
         {
             internal readonly OpenAxisClient Client = new OpenAxisClient("test");
-            internal readonly Adapter Adapter = new Adapter();
+            internal readonly Adapter Adapter;
             internal readonly Scheduler Scheduler = new Scheduler();
             internal readonly NavigationSession Session;
             internal List<Msg> Messages = new List<Msg>();
@@ -197,8 +199,9 @@ namespace OpenAxis.ConformanceTests
             internal Func<Msg, Task>? SendOverride;
             internal Harness(int maxQueries = 32, int budget = 32,
                 Func<CameraPoseValue, CameraPoseValue, PoseDifference>? comparison = null, NavigationObserver? observer = null,
-                Objects? objects = null, bool observeObjects = true, int maxWork = 64, OpenAxis.Diagnostics.NavigationDiagnostics? diagnostics = null)
+                Objects? objects = null, bool observeObjects = true, int maxWork = 64, OpenAxis.Diagnostics.NavigationDiagnostics? diagnostics = null, Adapter? adapter = null, bool reportsViewportBounds = false)
             {
+                Adapter = adapter ?? new Adapter();
                 Session = new NavigationSession(Client, Adapter, Scheduler, observation: Adapter.Read, clock: () => Now,
                     maxQueries: maxQueries, drainBudget: budget, maxWork: maxWork, captureSender: () =>
                     {
@@ -210,7 +213,7 @@ namespace OpenAxis.ConformanceTests
                             destination.Add(message);
                             return Task.CompletedTask;
                         };
-                    }, comparison: comparison, observer: observer, diagnostics: diagnostics, objectAdapter: objects,
+                    }, comparison: comparison, observer: observer, diagnostics: diagnostics, reportsViewportBounds: reportsViewportBounds, objectAdapter: objects,
                     objectObservation: objects != null && observeObjects ? objects.Read : (Func<object, ObjectPoseValue?>?)null);
                 Adapter.Session = Session;
                 State(ConnectionState.Connected);
@@ -228,7 +231,7 @@ namespace OpenAxis.ConformanceTests
             internal void Ready() { Start(); Query(); Scheduler.Run(); }
         }
 
-        private sealed class Objects : INavigationObjectAdapter, INavigationObjectCapture
+        private class Objects : INavigationObjectAdapter, INavigationObjectCapture
         {
             internal object? Context = new object();
             internal ObjectPoseValue Pose = new ObjectPoseValue(new Vec3(0, 0, 0), new Vec3(0, 0, 0));
@@ -516,8 +519,163 @@ namespace OpenAxis.ConformanceTests
             }
         }
 
+        private sealed class FeedbackAdapter : Adapter, INavigationMarkerRenderer
+        {
+            internal readonly List<IReadOnlyList<NavigationMarker>> Feedback = new();
+            internal bool FailFeedback;
+            public void ShowNavigationMarkers(object context, NavigationTarget target, IReadOnlyList<NavigationMarker> feedback) {
+                Check(target == NavigationTarget.Camera && ReferenceEquals(context,Context),"bound camera marker context");
+                if (FailFeedback) throw new InvalidOperationException("renderer unavailable");
+                Feedback.Add(feedback);
+            }
+        }
+
+        private sealed class MarkerObjects : Objects, INavigationMarkerRenderer
+        {
+            internal readonly List<IReadOnlyList<NavigationMarker>> Feedback = new();
+            public void ShowNavigationMarkers(object context,NavigationTarget target,IReadOnlyList<NavigationMarker> markers)
+            {
+                Check(target == NavigationTarget.Object && ReferenceEquals(context,Context),"object renderer binding");
+                Feedback.Add(markers);
+            }
+        }
+
+        private static void MarkerTargets()
+        {
+            var fixture = Program.LoadFixture("markers.json");
+            var styles = NavigationMarkerStyles.Unpack(Program.Map(fixture["styles"]));
+            var camera = new FeedbackAdapter();
+            var objects = new MarkerObjects();
+            var h = new Harness(adapter:camera,objects:objects);
+            h.Start(); h.Query(values:new[] {"camera.pose","object.pose"}); h.Scheduler.Run();
+            foreach (var test in Program.Cases(fixture,"pivot_snapshots"))
+            {
+                var message = MsgDispatch.Unpack(Program.Map(test["message"]));
+                h.Dispatch(message); h.Scheduler.Run();
+                var snapshot = (message is CameraPivot ? camera.Feedback : objects.Feedback).Last();
+                Check(snapshot.Select(m=>m.Role.ToString().ToLowerInvariant()).SequenceEqual(((object[])test["roles"]).Cast<string>()),"fixture marker list");
+            }
+            h.Session.OnNavigationMarkerStyles(styles); h.Scheduler.Run();
+            Check(objects.Feedback.Last().Count == 2 && objects.Feedback.Last()[0].Style.OuterRadiusPx == 2,"stationary object refresh");
+            Check(camera.Feedback.Last().Count == 1 && camera.Feedback.Last()[0].Style.OuterRadiusPx == 2,"stationary camera refresh");
+            h.Session.OnNavigationMarkerStyles(new NavigationMarkerStyles());
+            h.State(ConnectionState.Disconnected);
+            h.State(ConnectionState.Connected);
+            h.Start(8); h.Query(2,8,new[]{"object.pose"}); h.Scheduler.Run();
+            Check(objects.Feedback.Last().Count == 0 && camera.Feedback.Last().Count == 0,"queued refresh retires before replacement");
+            h.Dispatch(new ObjectPivot { GestureId=8,Point=new double[3] }); h.Scheduler.Run();
+            Check(objects.Feedback.Last()[0].Style == MarkerStyle.DefaultPivot && objects.Pivots.Count == 0,"fresh connection default object renderer");
+            h.Session.Dispose(); h.Scheduler.Run();
+            var legacy = new Objects();
+            h = new Harness(objects:legacy);
+            h.Start(); h.Query(values:new[] {"object.pose"}); h.Scheduler.Run();
+            foreach (var anchor in new[]{1.0,2.0})
+            {
+                h.Dispatch(new ObjectPivot {GestureId=7,Point=new double[3],Anchor=new[]{anchor,0,0}}); h.Scheduler.Run();
+            }
+            h.Session.OnNavigationMarkerStyles(styles); h.Scheduler.Run();
+            h.Session.Dispose(); h.Scheduler.Run();
+            Check(legacy.Pivots.Count == 2 && legacy.Pivots[0].HasValue && !legacy.Pivots[1].HasValue,"point-only object ignores anchor-only and style changes");
+        }
+
+        private sealed class LegacyBaseAdapter : NavigationAdapter
+        {
+            internal readonly List<Vec3?> Pivots = new List<Vec3?>();
+            public override object CaptureContext() => this;
+            public override bool IsCurrent(object context) => ReferenceEquals(context, this);
+            public override INavigationCapture BeginQuery(object context) => throw new NotSupportedException();
+            public override NavigationWriteResult ApplyCamera(object context, CameraPoseValue desired, NavigationState? state, Vec3? pivot) => new NavigationWriteResult(true, desired);
+            public override void ShowPivot(object context, Vec3? point) => Pivots.Add(point);
+        }
+
+        private static void ViewportLifecycle()
+        {
+            var fixture = Program.LoadFixture("viewport-lifecycle.json");
+            foreach (var declared in new[] { false, true })
+            {
+                var adapter = new Adapter { Context = null!, Viewport = new Dictionary<string, object> { ["bounds"] = fixture["bounds"] } };
+                var h = new Harness(adapter: adapter, reportsViewportBounds: declared);
+                var stages = new List<string[]>();
+                void Capture()
+                {
+                    h.Scheduler.Run();
+                    stages.Add(h.Messages.OfType<ViewportBounds>().Select(message => {
+                        if (message.Bounds == null) {
+                            Check(message.GestureId == null, "lost viewport clears idle placement");
+                            return "clear";
+                        }
+                        if (message.GestureId == null) return "idle";
+                        Check(message.GestureId == 7, "bound viewport uses the active gesture");
+                        return "bound";
+                    }).ToArray());
+                    h.Messages.Clear();
+                }
+                Capture();
+                adapter.Context = new object();
+                h.Session.ViewportChanged(); Capture();
+                h.Ready();
+                h.Session.ViewportChanged(); Capture();
+                adapter.Context = null!;
+                h.Session.CheckContext(); Capture();
+                h.State(ConnectionState.Disconnected); h.State(ConnectionState.Connected); Capture();
+                var expected = Program.Map(fixture["reports"])[declared ? "declared" : "auto"];
+                Check(JsonSerializer.Serialize(stages) == JsonSerializer.Serialize(expected), "viewport reporter lifecycle");
+                h.Session.Dispose(); h.Scheduler.Run();
+            }
+        }
+
+        private static void Extensions()
+        {
+            var legacy = new LegacyBaseAdapter();
+            INavigationAdapter renderer = legacy;
+            renderer.ShowPivot(legacy,new Vec3(1,2,3));
+            renderer.ShowPivot(legacy,null);
+            Check(legacy.Pivots.Count == 2 && legacy.Pivots[0]!.Value.X == 1 && legacy.Pivots[1] == null, "base adapter forwards update and clear to legacy override once");
+            var bounds = new Dictionary<string, object> {
+                ["coordinate_space"] = "client-relative",
+                ["rect"] = new Dictionary<string, object> { ["x"] = 4.0, ["y"] = 20.0, ["width"] = 800.0, ["height"] = 600.0 }
+            };
+            var adapter = new FeedbackAdapter { Viewport = new Dictionary<string, object> { ["bounds"] = bounds } };
+            var h = new Harness(adapter: adapter);
+            h.Scheduler.Run();
+            Check(h.Messages.OfType<ViewportBounds>().Count() == 1 && h.Messages.OfType<ViewportBounds>().Last().GestureId == null, "initial viewport is unscoped");
+            h.Start(); h.Session.ViewportChanged(); h.Session.ViewportChanged(); h.Scheduler.Run();
+            h.Dispatch(Pose(11, 1)); h.Scheduler.Run();
+            Check(adapter.Writes.Count == 0, "viewport capture cannot authorize writes");
+            h.Query(); h.Scheduler.Run();
+            h.Session.ViewportChanged(); h.Session.ViewportChanged(); h.Scheduler.Run();
+            Check(h.Messages.OfType<ViewportBounds>().Count() == 3 && h.Messages.OfType<ViewportBounds>().Last().GestureId == 7, "resize coalesces and uses bound gesture");
+            adapter.Viewport = NavigationQuery.Unavailable;
+            h.Session.ViewportChanged(); h.Scheduler.Run();
+            Check(h.Messages.OfType<ViewportBounds>().Last().Bounds == null, "unavailable viewport clears prior bounds");
+            foreach (var anchor in new double[]?[] { new[] { 1.0, 2, 3 }, new[] { 4.0, 5, 6 }, null }) {
+                h.Dispatch(new CameraPivot { GestureId = 7, Point = new double[3], Anchor = anchor }); h.Scheduler.Run();
+            }
+            Check(adapter.Feedback.Count == 3 && adapter.Feedback[0][1].Point.X == 1 && adapter.Feedback[1][1].Point.X == 4 && adapter.Feedback[2].Count == 1, "anchor-only changes and absent anchor delivered");
+            Check(adapter.Pivots.Count == 0, "new feedback takes precedence over legacy pivot");
+            var styles = NavigationMarkerStyles.Unpack(Program.Map(Program.LoadFixture("markers.json")["styles"]));
+            h.Session.OnNavigationMarkerStyles(styles); h.Scheduler.Run();
+            Check(adapter.Feedback.Last()[0].Style.Color == (240,32,16), "style change redraws stationary camera");
+            Check(adapter.Feedback[2][0].Style.Color == (0,255,0), "old snapshot retains default style");
+            adapter.FailFeedback = true;
+            h.Dispatch(new CameraPivot { GestureId = 7, Point = new double[3] }); h.Scheduler.Run();
+            Check(h.Session.IsActive && adapter.Pivots.Count == 0, "feedback failure never invokes legacy fallback or cancels navigation");
+            adapter.FailFeedback = false;
+            adapter.Viewport = new Dictionary<string, object> { ["bounds"] = bounds };
+            adapter.OnFact = h.Session.ViewportChanged;
+            h.Query(id: 9, values: new[] { "viewport.bounds" }, first: new[] { "viewport.bounds" }); h.Scheduler.Run();
+            var result = (Dictionary<string, object>)h.Messages.OfType<Response>().Single(r => r.Id == 9).Result!;
+            Check(((Dictionary<string, object>)result["values"]).Count == 0 && result["first"] == null, "superseded viewport fact omitted from values and first");
+            h.Dispatch(new MotionEnd { GestureId = 7 }); h.Scheduler.Run();
+            Check(adapter.Feedback.Last().Count == 0, "feedback lifecycle clears both markers");
+            h.Session.Dispose(); h.Scheduler.Run();
+        }
+
         internal static int Run()
         {
+            Extensions();
+            ViewportLifecycle();
+            MarkerTargets();
             {
             var evidence = new EvidenceObserver();
             var evidenceHarness = new Harness(observer: evidence);
@@ -614,7 +772,7 @@ namespace OpenAxis.ConformanceTests
             Check(h.Scheduler.Queue.Count == 1, "wake coalesced");
             h.Scheduler.Run();
             Check(h.Adapter.Writes.SequenceEqual(new[] { 29.0 }), "latest pose applied");
-            Check(h.Adapter.Facts.SequenceEqual(new[] { "camera.pose", "missing", "pick.cursor" }), "short circuit uses evaluator");
+            Check(h.Adapter.Facts.SequenceEqual(new[] { "viewport.bounds", "camera.pose", "missing", "pick.cursor" }), "initial viewport capture precedes query evaluation");
 
             h = new Harness(); h.Ready();
             Task.Run(() => h.Dispatch(Pose(11, 1))).GetAwaiter().GetResult();
@@ -627,12 +785,12 @@ namespace OpenAxis.ConformanceTests
             h = new Harness(); h.Start(); h.Query(gesture: null); h.Dispatch(Pose(11, 1)); h.Scheduler.Run();
             Check(h.Adapter.Writes.Count == 0, "unscoped query cannot authorize camera");
 
-            h = new Harness(); h.Start(); h.Adapter.OnFact = () => h.Adapter.Context = new object(); h.Query(); h.Scheduler.Run();
+            h = new Harness(); h.Scheduler.Run(); h.Start(); h.Adapter.OnFact = () => h.Adapter.Context = new object(); h.Query(); h.Scheduler.Run();
             Check(h.Messages.OfType<Response>().Count() == 1 && h.Messages.OfType<Response>().Single().Error != null,
                 "invalid context fails query once");
             Check(h.Messages.OfType<MotionCancel>().Count() == 1, "invalid context sends cancellation");
 
-            h = new Harness(); h.Start(); h.Adapter.OnFact = () => h.Start(8); h.Query(); h.Scheduler.Run();
+            h = new Harness(); h.Scheduler.Run(); h.Start(); h.Adapter.OnFact = () => h.Start(8); h.Query(); h.Scheduler.Run();
             Check(h.Messages.OfType<Response>().Count() == 1, "replacement during query retires once");
 
             h = new Harness(); h.Ready(); h.Adapter.ReadFail = true; h.Dispatch(Pose(20, 1)); h.Scheduler.Run();

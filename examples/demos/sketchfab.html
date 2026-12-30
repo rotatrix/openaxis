@@ -6,7 +6,9 @@
   <style>
     *{box-sizing:border-box}body{margin:0;background:#10171e;color:#e7eef4;font:14px/1.5 system-ui}main{display:grid;grid-template-columns:330px 1fr;height:100dvh}aside{padding:24px;overflow:auto;border-right:1px solid #344552}a{color:#91ccfa}h1{font-size:24px;margin:12px 0 8px}h2{font-size:14px;margin:22px 0 8px}p{color:#acbeca}button,input,select{font:inherit;border:1px solid #486174;border-radius:6px;background:#203342;color:#eef6fc;padding:7px}button{cursor:pointer}button:hover{background:#36546a}button:disabled{opacity:.4;cursor:default}input{min-width:0;width:100%}label{display:block;margin:8px 0}input[type=checkbox]{width:auto}fieldset{border:0;padding:0;margin:0}.row{display:flex;gap:6px;margin:6px 0}.row>*{flex:1}.status{padding:10px;background:#182d3a;border-radius:6px;color:#a8dcff;overflow-wrap:anywhere}#stage{position:relative;min-height:350px}iframe{width:100%;height:100%;border:0}#shield{position:absolute;inset:0;display:none;cursor:default}body.controlled #shield{display:block}pre{font-size:11px;white-space:pre-wrap;color:#a9c0cf}small{color:#9aacb8}details{margin-top:20px}summary{cursor:pointer}@media(max-width:720px){main{grid-template-columns:1fr;height:auto}aside{order:2}#stage{height:60dvh}}
   </style>
-  <style>#pivot-marker{position:absolute;width:18px;height:18px;transform:translate(-50%,-50%);border:2px solid #ffc857;border-radius:50%;box-shadow:0 0 0 2px #152533;pointer-events:none;z-index:2}#pivot-marker::before,#pivot-marker::after{content:'';position:absolute;background:#ffc857}#pivot-marker::before{width:24px;height:2px;left:-5px;top:6px}#pivot-marker::after{height:24px;width:2px;top:-5px;left:6px}</style>
+  <style>
+    .navigation-marker{position:absolute;transform:translate(-50%,-50%);pointer-events:none;z-index:2}
+  </style>
 </head>
 <body><main>
   <aside>
@@ -53,7 +55,7 @@
     <details><summary>Viewer API details</summary><button id="readback">Check camera readback</button><pre id="diagnostics">Waiting for viewerready.</pre></details>
     <p><small>Connects automatically when the model is ready. Escape toggles device pause. Native Sketchfab navigation stays disabled so its camera does not conflict with OpenAxis. Experimental roll API; exact Z-up poles are not supported.</small></p>
   </aside>
-  <div id="stage"><iframe id="viewer" title="Sketchfab model" allow="autoplay; fullscreen; xr-spatial-tracking" allowfullscreen></iframe><div id="shield" aria-label="Camera controlled by OpenAxis"></div><div id="pivot-marker" aria-label="Server-selected pivot" hidden></div></div>
+  <div id="stage"><iframe id="viewer" title="Sketchfab model" allow="autoplay; fullscreen; xr-spatial-tracking" allowfullscreen></iframe><div id="shield" aria-label="Camera controlled by OpenAxis"></div></div>
 </main>
 <script src="https://static.sketchfab.com/api/sketchfab-viewer-1.12.1.js"></script>
 <script type="module" src="./lib/sketchfab-demo.js"></script>

@@ -2,7 +2,8 @@
 #include <array>
 #include <functional>
 #include <nlohmann/json.hpp>
-#include <openaxis/geometry.hpp>
+#include <openaxis/markers.hpp>
+#include <openaxis/viewport.hpp>
 #include <optional>
 #include <string>
 #include <vector>
@@ -49,7 +50,15 @@ class MyApplication {
     int width = 1200, height = 800;
     double cursor_x = 600, cursor_y = 400;
     bool diagnostics = false, free_camera = false;
-    std::optional<Vec3> pivot, object_pivot;
+    struct MarkerSet {
+        unsigned generation = 0;
+        int object = -1;
+        std::vector<openaxis::NavigationMarker> markers;
+    };
+    MarkerSet camera_markers, object_markers;
+    double logical_to_framebuffer = 1;
+    int framebuffer_height = 800;
+    openaxis::ViewportSample viewport_bounds;
     explicit MyApplication(const std::string &scene);
     void reset();
     void begin_edit();
